@@ -953,6 +953,21 @@ async def run_tests(base):
         lid = link["id"]
         assert link["pubkey"] == entry["pubkey"] and link["profile"] == profile
         assert test_key not in json.dumps(link)
+        sibling_payload = await signer.nip04_encrypt(
+            target, json.dumps(dict(history, id="sibling-live"))
+        )
+        sibling_event = (
+            nip.EventBuilder(nip.Kind(4), sibling_payload)
+            .tags([nip.Tag.public_key(target)])
+            .custom_created_at(nip.Timestamp.from_secs(entry["created"]))
+            .sign_with_keys(peer)
+        )
+        assert (
+            await api.post(
+                url + "/manage",
+                json=dict(restore, id=lid, signedEvent=sibling_event.as_json()),
+            )
+        ).status_code == 400
         assert (
             await api.post(url + "/manage", json=dict(imported, merchant=entry["id"]))
         ).status_code == 400
@@ -974,15 +989,13 @@ async def run_tests(base):
                         return row
             raise AssertionError("Order missing")
 
-        async def wait_state(state):
+        async def current_merchant():
+            entries = (await call("GET", "/dashboard"))["entries"]
+            return next(e for e in entries if e["id"] == entry["id"])
+
+        async def wait_state(state, field="restoreState"):
             async with asyncio.timeout(15):
-
-                async def current():
-                    entries = (await call("GET", "/dashboard"))["entries"]
-                    found = next(e for e in entries if e["id"] == entry["id"])
-                    return found.get("restoreState")
-
-                while await current() != state:
+                while (await current_merchant()).get(field) != state:
                     await asyncio.sleep(0.1)
 
         async def enqueue(*args):
@@ -1065,6 +1078,21 @@ async def run_tests(base):
                 await wait_state("reading orders")
                 op, orders_sub, query = relay.sent[-1]
                 assert op == "REQ" and query["#p"] == [entry["pubkey"]]
+                broken = json.loads(
+                    nip.EventBuilder(nip.Kind(4), "malformed ciphertext")
+                    .tags([nip.Tag.public_key(target)])
+                    .custom_created_at(nip.Timestamp.from_secs(stamp))
+                    .sign_with_keys(peer)
+                    .as_json()
+                )
+                await enqueue("EVENT", orders_sub, broken)
+                await wait_state("disconnected", "subscription")
+                relay = Relay()
+                await dispatch_wasm_schedule(jobs.data[0])
+                op, restarted, query2 = relay.sent[-1]
+                assert op == "REQ" and query2 == query and restarted != orders_sub
+                orders_sub = restarted
+                await enqueue("EVENT", orders_sub, broken)
                 first = json.loads(await old_order(target, dict(history, id="bulk")))
                 conflict = json.loads(
                     await old_order(
@@ -1080,6 +1108,7 @@ async def run_tests(base):
                     await enqueue("EVENT", orders_sub, event)
                 await enqueue("EOSE", orders_sub)
                 await wait_state("relay finished")
+                assert (await current_merchant())["restorePartial"]
                 archive = (await owner("history"))["events"]
                 assert len(archive) == 4
                 assert {r["kind"] for r in archive} == {0, 4, 30017, 30018}

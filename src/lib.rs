@@ -1177,7 +1177,7 @@ fn restore_order(e: &V, v: &V) -> Res {
     let event: V = serde_json::from_str(raw).map_err(|_| "Invalid event JSON")?;
     if event["kind"] != KIND
         || num(&event, "created_at") == 0
-        || num(&event, "created_at") >= num(e, "created")
+        || num(&event, "created_at") >= merchant_created(e)?
         || !event["tags"]
             .as_array()
             .is_some_and(|tags| tags.iter().any(|t| t[0] == "p" && t[1] == e["pubkey"]))
@@ -1188,16 +1188,11 @@ fn restore_order(e: &V, v: &V) -> Res {
     {
         return Err("Expected an older signed order addressed to this merchant");
     }
-    archive(e, &event)
+    archive(e, &event, false)
 }
-fn archive(e: &V, event: &V) -> Res {
+fn archive(e: &V, event: &V, relay: bool) -> Res {
     let peer = field(event, "pubkey")?;
-    let plaintext = nip::nip04_decrypt(&nip::DecryptInput {
-        private_key: signing_key(e)?,
-        public_key: peer.into(),
-        ciphertext: event["content"].as_str().ok_or("Missing message")?.into(),
-    })
-    .plaintext;
+    let plaintext = decrypt_message(e, event, peer, relay)?;
     let request: V = serde_json::from_str(&plaintext).map_err(|_| "Expected an encrypted order")?;
     let reference = field(&request, "id")?;
     let items = request["items"].as_array().ok_or("Missing order lines")?;
@@ -1636,6 +1631,14 @@ fn merchant_id(e: &V) -> Res<&str> {
         },
     )
 }
+fn merchant_created(e: &V) -> Res<u64> {
+    // A linked stall must not claim messages still eligible for live
+    // checkout at an older sibling.
+    if e["merchant"].is_string() {
+        return Ok(num(&get(E, merchant_id(e)?, None)?, "created"));
+    }
+    Ok(num(e, "created"))
+}
 fn signing_key(e: &V) -> Res<String> {
     if e["merchant"].is_string() {
         let root = get(E, merchant_id(e)?, None)?;
@@ -1900,6 +1903,43 @@ fn catalog_acceptance_requires_all_current_events() {
     assert!(!catalog_ack(&mut e, "e", true));
     assert_eq!(e["catalogState"], "stale");
 }
+// A signed event can still contain invalid ciphertext. A host decryption
+// failure traps the invocation and closes the socket. Keep an owner-scoped
+// marker across that boundary so reconnecting cannot trap on the same event
+// forever. A manual import can still retry after an interrupted host call.
+fn decrypt_message(e: &V, event: &V, peer: &str, relay: bool) -> Res<String> {
+    let data = nip::DecryptInput {
+        private_key: signing_key(e)?,
+        public_key: peer.into(),
+        ciphertext: event["content"].as_str().ok_or("Invalid content")?.into(),
+    };
+    let key = format!("decrypt-{}-{}", merchant_id(e)?, field(event, "id")?);
+    if relay {
+        if h::storage_get(&h::StorageGetRequest {
+            table: "inbox".into(),
+            id: key.clone(),
+            tx_id: None,
+        })
+        .data_json
+        .is_some()
+        {
+            return Err("Previous decryption interrupted");
+        }
+        put("inbox", &json!({"id":key,"parent":merchant_id(e)?}), None)?;
+    }
+    let plaintext = nip::nip04_decrypt(&data).plaintext;
+    if relay
+        && !h::storage_delete(&h::StorageDeleteRequest {
+            table: "inbox".into(),
+            id: key,
+            tx_id: None,
+        })
+        .ok
+    {
+        return Err("Could not clear decryption marker");
+    }
+    Ok(plaintext)
+}
 fn relay(v: V) -> Res {
     if v["type"] == "closed" {
         relay_control(field(&v, "connectionId")?, &V::Null)?;
@@ -1945,17 +1985,8 @@ fn relay(v: V) -> Res {
         return Err("Untrusted message");
     }
     let peer = field(event, "pubkey")?;
-    let data = nip::DecryptInput {
-        private_key: signing_key(&e)?,
-        public_key: peer.into(),
-        ciphertext: event["content"].as_str().ok_or("Invalid content")?.into(),
-    };
-    let value = if KIND == 4 || data.ciphertext.contains("?iv=") {
-        nip::nip04_decrypt(&data)
-    } else {
-        nip::nip44_decrypt(&data)
-    };
-    let request: V = serde_json::from_str(&value.plaintext).unwrap_or_default();
+    let plaintext = decrypt_message(&e, event, peer, true)?;
+    let request: V = serde_json::from_str(&plaintext).unwrap_or_default();
     let order = request["type"] == 0;
     let message = if order {
         // Linked stalls may receive the same DM. Only the matching catalog
@@ -1969,10 +2000,10 @@ fn relay(v: V) -> Res {
         }
         format!("Order {reference}")
     } else {
-        if value.plaintext.trim().is_empty() || value.plaintext.len() > 2000 {
+        if plaintext.trim().is_empty() || plaintext.len() > 2000 {
             return Err("Invalid customer message");
         }
-        value.plaintext
+        plaintext
     };
     let event_id = field(event, "id")?;
     tx(|t| {

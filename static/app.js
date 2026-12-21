@@ -397,13 +397,17 @@ function entry(e) {
           'Request older signed merchant events and encrypted orders from this relay. Nothing will be published, invoiced or reserved by the import. Disconnect to stop.',
         ),
         e.restoreState && note('History · ' + e.restoreState),
+        e.restorePartial &&
+          note(
+            'Partial history. Some events were invalid, conflicting or unreadable. Review missing orders with the customer.',
+          ),
         button('Start history sync', () => change('restore-history')),
         button('View merchant history', () => openHistory(e)),
       ]),
       h('details', [
         h('summary', 'Restore an old order'),
         note(
-          'Paste a signed customer event from before this stall was created. Restored orders are read-only and have no verified payment or stock reservation.',
+          'Paste a signed customer event from before the original merchant stall was created. Restored orders are read-only and have no verified payment or stock reservation.',
         ),
         form('signedEvent', 'Restore order', (data) =>
           change('restore-order', data),

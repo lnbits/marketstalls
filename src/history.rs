@@ -36,7 +36,7 @@ pub(super) fn start(e: &V) -> Res {
     let connected = connect(&current)?;
     let cutoff = now()
         .saturating_sub(301)
-        .max(num(e, "created").saturating_sub(1));
+        .max(merchant_created(e)?.saturating_sub(1));
     let state = json!({"cutoff":cutoff,"until":cutoff,"incoming":false});
     request(&connected, state)?;
     Ok(json!({"requested":true}))
@@ -52,12 +52,16 @@ fn request(e: &V, mut state: V) -> Res<()> {
         filter["authors"] = json!([e["pubkey"]]);
         filter["kinds"] = json!([0, KIND, 30017, 30018]);
     }
+    let first_page = state.get("subscription").is_none();
     state["subscription"] = json!(subscription);
     state["socket"] = e["socket"].clone();
     state["expires"] = json!(now() + 120);
     state["count"] = json!(0);
     state["oldest"] = state["until"].clone();
     change(E, field(e, "id")?, |row| {
+        if first_page {
+            row["restorePartial"] = json!(false);
+        }
         row["restoreState"] = json!(if state["incoming"] == true {
             "reading orders"
         } else {
@@ -108,6 +112,10 @@ pub(super) fn frame(socket: &str, frame: &V) -> Res<()> {
                 })
                 .valid
             {
+                change(E, key, |row| {
+                    row["restorePartial"] = json!(true);
+                    Ok(())
+                })?;
                 return Err("Invalid history event");
             }
             // Persist progress before parsing untrusted ciphertext. Until EOSE
@@ -118,10 +126,21 @@ pub(super) fn frame(socket: &str, frame: &V) -> Res<()> {
                 s["oldest"] = json!(num(s, "oldest").min(timestamp));
                 Ok(())
             })?;
-            if r["incoming"] == true {
-                archive(&e, event)?;
+            let result = if r["incoming"] == true {
+                archive(&e, event, true).map(|_| ())
             } else {
-                save(&e, event)?;
+                save(&e, event)
+            };
+            if let Err(reason) = result {
+                // Duplicate references never replace a saved order. An
+                // unreadable record is visible to the merchant as a partial page.
+                if !matches!(reason, "Known order reference" | "Known event") {
+                    change(E, key, |row| {
+                        row["restorePartial"] = json!(true);
+                        Ok(())
+                    })?;
+                }
+                return Err(reason);
             }
         }
         Some("CLOSED") => {
@@ -192,13 +211,8 @@ fn save(e: &V, event: &V) -> Res<()> {
     let (address, content) = if kind == KIND {
         let peer = tag(event, "p")?;
         customer_key(field(e, "id")?, peer)?;
-        let decrypted = nip::nip04_decrypt(&nip::DecryptInput {
-            private_key: signing_key(e)?,
-            public_key: peer.into(),
-            ciphertext: event["content"].as_str().ok_or("Missing message")?.into(),
-        });
-        let data: V =
-            serde_json::from_str(&decrypted.plaintext).map_err(|_| "Expected order update")?;
+        let decrypted = decrypt_message(e, event, peer, true)?;
+        let data: V = serde_json::from_str(&decrypted).map_err(|_| "Expected order update")?;
         let reference = field(&data, "id")?;
         if reference.len() > 100 || !matches!(data["type"].as_u64(), Some(1 | 2)) {
             return Err("Invalid order update");
