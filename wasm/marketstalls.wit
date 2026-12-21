@@ -23,6 +23,9 @@ interface host {
     description-hash: option<string>, unhashed-description: option<string>
   }
   record invoice-response { payment-hash: string, payment-request: string, checking-id: string }
+  record refresh-payment-request { wallet-id: string, checking-id: string }
+  record refresh-payment-response { checking-id: string, payment-hash: string, status: string, amount-msat: u64, fee-msat: u64, pending: bool, success: bool }
+  refresh-payment: func(request: refresh-payment-request) -> refresh-payment-response;
   record invoice-status-request { payment-hash: string, source-id: string }
   record invoice-status-response { paid: bool, pending: bool, failed: bool, amount-msat: s64 }
   record user-wallet { id: string, name: string, currency: option<string>, wallet-type: string, onchain-network: option<string>, receiving-ready: bool }

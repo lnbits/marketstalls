@@ -1,6 +1,6 @@
 'use strict'
 const { h, ref, createApp } = Vue
-const { call, followTheme } = window.portBridge
+const { request, call, followTheme } = window.portBridge
 const { app, title, fields, customer, notice } = {
   app: 'marketstalls',
   title: 'Market Stalls',
@@ -8,7 +8,7 @@ const { app, title, fields, customer, notice } = {
     'title description wallet:wallet price:number:100 stock:number:10 relay:url currency:text:SAT',
   customer: 'name',
   notice:
-    'Admin only. Publish test stalls and products to a simulated Nostr relay. Use disposable test data.',
+    'For testing, use an isolated FakeWallet and a test relay. Published catalogs are public.',
 }
 const origin = new URL(location.href).origin
 const page = ref({}),
@@ -27,8 +27,6 @@ const qr = (value) =>
   h('div', { class: 'qr' }, [
     h(QrcodeVue.default, { value, size: 228, level: 'M' }),
   ])
-const link = (href, label = href) =>
-  h('a', { href, target: '_blank', rel: 'noreferrer noopener' }, label)
 async function run(fn) {
   if (busy.value) return
   busy.value = true
@@ -60,6 +58,7 @@ const labels = {
   shipping_id: 'Shipping zone',
   address: 'Shipping address',
   tracking: 'Tracking or fulfillment message',
+  hash: 'Incoming payment hash',
 }
 function form(spec, submit, handler, initial = {}) {
   const inputs = spec
@@ -109,7 +108,17 @@ function form(spec, submit, handler, initial = {}) {
       const input = options
         ? h(
             'select',
-            { name, required: true },
+            {
+              name,
+              'aria-label': labels[name] || name,
+              required: true,
+              onChange:
+                name === 'shipping_id'
+                  ? (event) => {
+                      selectedZone.value = event.target.value
+                    }
+                  : undefined,
+            },
             options.map(([id, text]) =>
               h('option', { value: id, selected: initial[name] === id }, text),
             ),
@@ -160,7 +169,10 @@ async function action(data) {
     'POST',
     data,
   )
-  result.value = res
+  result.value =
+    data.action === 'reconcile'
+      ? { order: data.order, status: res.status }
+      : null
   await reload()
 }
 
@@ -173,6 +185,14 @@ function entry(e) {
     h('h2', e.title),
     note(e.description),
     note(e.pubkey),
+    note('Subscription · ' + (e.subscription || 'disconnected')),
+    e.subscription === 'rejected' &&
+      note(
+        'The relay closed the subscription. The schedule will request it again.',
+      ),
+    note('Catalog · ' + (e.catalogState || 'unpublished')),
+    ['stale', 'incomplete', 'rejected'].includes(e.catalogState) &&
+      note('Review the catalog and publish the latest changes.'),
     button(e.active ? 'Pause' : 'Resume', () => change('toggle')),
     e.active && [
       button('Connect and publish', () => change('connect')),
@@ -200,7 +220,12 @@ function entry(e) {
           form(
             spec,
             'Save product',
-            (data) => change('product', { ...data, product: p.id }),
+            (data) =>
+              change('product', {
+                ...data,
+                product: p.id,
+                expectedStock: p.quantity,
+              }),
             {
               ...p,
               title: p.name,
@@ -208,6 +233,26 @@ function entry(e) {
               image: p.images[0],
               categories: p.categories.join(', '),
             },
+          ),
+          ...(e.shipping || []).map((z) =>
+            h('details', [
+              h('summary', 'Shipping · ' + z.name),
+              form(
+                'extra:number:0',
+                'Set zone price',
+                (data) =>
+                  change('surcharge', { ...data, zone: z.id, product: p.id }),
+                { extra: p.shippingCosts?.[z.id] ?? p.extra },
+              ),
+              p.shippingCosts?.[z.id] !== undefined &&
+                button('Use default shipping', () =>
+                  change('surcharge', {
+                    zone: z.id,
+                    product: p.id,
+                    inherit: true,
+                  }),
+                ),
+            ]),
           ),
           p.active &&
             button('Retire product', () => change('retire', { product: p.id })),
@@ -239,19 +284,57 @@ function record(o) {
   return card(
     h('strong', o.details?.name || o.details?.reference || o.id),
     note(o.status + ' · ' + o.amount + ' sats'),
-    detail(o.details),
-    o.status === 'pending' && [
-      button('Check settlement', async () => {
-        await call('/receipt/' + o.id)
-        await reload()
-      }),
+    note('Order ' + o.id),
+    ...(o.details?.items || []).map((line) =>
+      note(
+        line.quantity +
+          ' × ' +
+          line.name +
+          ' · ' +
+          (line.price + line.extra) * line.quantity +
+          ' ' +
+          o.details.currency,
+      ),
+    ),
+    o.tracking && note('Fulfillment · ' + o.tracking),
+    o.details &&
+      h('details', [
+        h('summary', 'Customer and order details'),
+        o.details.address && note(o.details.address),
+        o.details.contact &&
+          (typeof o.details.contact === 'string'
+            ? note(o.details.contact)
+            : detail(o.details.contact)),
+        o.details.peer && note('Buyer key · ' + o.details.peer),
+        note('Reference · ' + o.details.reference),
+        o.details.shipping_id && note('Zone · ' + o.details.shipping_id),
+        note('Total · ' + o.details.total + ' ' + o.details.currency),
+      ]),
+    o.delivery && note('Relay notification · ' + o.delivery),
+    o.status === 'issuing' && [
+      note(
+        'Issuance interrupted. Match the source ID in the wallet before binding this invoice.',
+      ),
+      form('hash', 'Reconcile invoice', (data) => change('reconcile', data)),
+    ],
+    ['pending', 'released'].includes(o.status) &&
+      button('Check settlement', () => change('reconcile')),
+    result.value?.order === o.id && note('Last check · ' + result.value.status),
+    o.status === 'pending' &&
       button('Release failed order', () => change('release')),
+    o.status === 'late' && [
+      note(
+        'Paid after release. Review availability before reserving this stock again.',
+      ),
+      button('Reserve for late payment', () => change('accept-late')),
     ],
     o.status === 'paid' &&
       form('tracking', 'Mark shipped', (data) => change('ship', data)),
     o.details?.peer &&
-      ['paid', 'shipped'].includes(o.status) &&
-      button('Send status', () => change('notify')),
+      ['pending', 'paid', 'shipped'].includes(o.status) &&
+      button(o.status === 'pending' ? 'Resend invoice' : 'Send status', () =>
+        change('notify'),
+      ),
   )
 }
 function owner() {
@@ -260,12 +343,12 @@ function owner() {
     button('Refresh', reload),
     offset.value > 0 &&
       button('Previous', () => {
-        offset.value -= 100
+        offset.value -= 10
         return reload()
       }),
-    Math.max(entries.length, orders.length) === 100 &&
+    Math.max(entries.length, orders.length) === 10 &&
       button('Next', () => {
-        offset.value += 100
+        offset.value += 10
         return reload()
       }),
     h('div', { class: 'columns' }, [
@@ -284,63 +367,125 @@ function owner() {
     ]),
   ]
 }
+const checkout = ref(null)
+const warning = ref('')
+const receiptUrl = () => origin + '/ext/' + app + '/r/' + checkout.value.id
+
+async function saveCheckout(next) {
+  checkout.value = next
+  try {
+    await request({
+      action: next ? 'storage.local.set' : 'storage.local.remove',
+      key: 'checkout',
+      value: JSON.stringify(next),
+    })
+  } catch {
+    warning.value =
+      'Browser storage unavailable. Save your private receipt before paying.'
+  }
+}
 async function poll() {
   clearTimeout(timer)
-  const status = await call('/receipt/' + key)
+  const status = await call('/receipt/' + checkout.value.id)
   page.value = status
   if (status.status === 'pending') timer = setTimeout(() => run(poll), 3000)
 }
-async function order(values) {
-  result.value = await call('/submit/' + key, 'POST', values)
-  if (result.value.published) {
-    await reload()
-    return
+async function recover() {
+  if (!checkout.value.id) {
+    const saved = await call('/submit/' + key, 'POST', {
+      request: checkout.value.request,
+      recoverOnly: true,
+    })
+    if (saved.status === 'absent') {
+      await saveCheckout(null)
+      await reload()
+      warning.value =
+        'No invoice was found. Review the cart before checking out again.'
+      return
+    }
+    await saveCheckout({ id: saved.id })
   }
-  key = result.value.id
   view.value = 'receipt'
-  page.value = { status: 'pending' }
+  page.value = {}
   await poll()
 }
+async function order(values) {
+  if (checkout.value) return recover()
+  if (
+    !values.items.length ||
+    values.items.some((i) => !Number.isInteger(i.quantity))
+  )
+    throw new Error('Choose a whole number of products.')
+  const reference = crypto.randomUUID()
+  // Persist the opaque reference before submitting, never shipping details.
+  await saveCheckout({ request: reference })
+  const sale = await call('/submit/' + key, 'POST', {
+    ...values,
+    request: reference,
+  })
+  await saveCheckout({ id: sale.id })
+  await recover()
+}
 function receipt() {
-  const s = page.value,
-    invoice = result.value?.pr
+  const s = page.value
   return card(
     h('h2', s.status || 'Checking payment'),
-    s.status === 'pending' && [
-      invoice &&
-        (invoice.startsWith('https://')
-          ? link(invoice, 'Open checkout')
-          : invoice.startsWith('bitcoin:')
-            ? [qr(invoice), note(invoice)]
-            : [
-                qr(invoice),
-                link('lightning:' + invoice, 'Pay with Lightning'),
-                h('details', [h('summary', 'Invoice'), note(invoice)]),
-              ]),
-      button('Check payment', poll),
-    ],
-    result.value?.successAction &&
-      h('details', [
-        h('summary', 'Save receipt link'),
-        note(result.value.successAction.url),
-      ]),
+    s.amount && note(s.amount + ' sats'),
+    s.status === 'pending' &&
+      s.pr && [
+        qr(s.pr),
+        note('Pay with Lightning'),
+        h('details', [h('summary', 'Invoice'), h('code', s.pr)]),
+      ],
+    (s.status === 'issuing' || (s.status === 'pending' && !s.pr)) &&
+      note(
+        'Invoice interrupted. Ask the merchant to reconcile this order before paying.',
+      ),
+    s.status === 'late' &&
+      note(
+        'Payment received after stock was released. Contact the merchant for fulfillment.',
+      ),
+    ['failed', 'released'].includes(s.status) &&
+      note(
+        'The invoice failed. Check your wallet before making a new purchase.',
+      ),
+    button('Check payment', poll),
+    note('Private receipt link'),
+    h('code', receiptUrl()),
     s.confirmation && h('h2', s.confirmation),
-
     s.tracking && note(s.tracking),
+    key &&
+      ['paid', 'shipped', 'released'].includes(s.status) &&
+      button('New purchase', async () => {
+        await saveCheckout(null)
+        cart.value = {}
+        view.value = 'public'
+        await reload()
+      }),
   )
 }
+const selectedZone = ref(null)
 const cart = ref({})
 function customerPage() {
+  if (checkout.value)
+    return card(
+      note(
+        'An earlier checkout needs review. Recover it before placing another order.',
+      ),
+      button('Recover checkout', recover),
+    )
   const p = page.value
+  const zone =
+    p.shipping?.find((z) => z.id === selectedZone.value) ?? p.shipping?.[0]
+  const shipping = (x) => (zone ? (x.shippingCosts?.[zone.id] ?? x.extra) : 0)
   const lines = (p.products || [])
     .map((x) => ({ product_id: x.id, quantity: cart.value[x.id] || 0 }))
     .filter((l) => l.quantity > 0)
   const price = (p.products || []).reduce(
-    (sum, x) =>
-      sum +
-      (x.price + (p.shipping.length ? x.extra : 0)) * (cart.value[x.id] || 0),
+    (sum, x) => sum + (x.price + shipping(x)) * (cart.value[x.id] || 0),
     0,
   )
+  const total = price + (zone?.cost ?? 0)
   return [
     card(
       h('h2', p.title),
@@ -350,9 +495,8 @@ function customerPage() {
           h('strong', x.name),
           note(x.description),
           note(x.price + ' ' + p.currency + ' · ' + x.quantity + ' left'),
-          x.extra > 0 &&
-            p.shipping.length > 0 &&
-            note('Shipping per item · ' + x.extra + ' ' + p.currency),
+          shipping(x) > 0 &&
+            note('Shipping per item · ' + shipping(x) + ' ' + p.currency),
           h('label', [
             'Quantity for ' + x.name,
             h('input', {
@@ -368,10 +512,12 @@ function customerPage() {
         ]),
       ),
       note('Subtotal · ' + price + ' ' + p.currency),
+      note('Total · ' + total + ' ' + p.currency),
       form(
         'name contact' + (p.shipping?.length ? ' shipping_id address' : ''),
         'Create invoice',
-        (v) => order({ ...v, items: lines }),
+        (v) => order({ ...v, items: lines, expectedTotal: total }),
+        { shipping_id: zone?.id },
       ),
     ),
   ]
@@ -379,9 +525,10 @@ function customerPage() {
 createApp({
   render: () =>
     h('main', [
-      h('small', 'LNbits · FakeWallet sandbox'),
+      h('small', 'LNbits · Market Stalls'),
       h('h1', title),
       view.value === 'owner' && note(notice),
+      warning.value && note(warning.value),
       error.value && h('aside', { role: 'alert' }, error.value),
       view.value === 'loading'
         ? note('Connecting…')
@@ -396,12 +543,27 @@ createApp({
   .mount('#app')
 run(async () => {
   const context = await followTheme()
-  key = context.routeParams?.receipt || context.routeParams?.id
-  if (context.public && context.routeParams?.receipt) {
-    view.value = 'receipt'
-    await poll()
+  if (!context.public) {
+    page.value = await call('/dashboard')
+    view.value = 'owner'
     return
   }
-  page.value = await call(context.public ? '/view/' + key : '/dashboard')
-  view.value = context.public ? 'public' : 'owner'
+  key = context.routeParams?.id
+  view.value = 'public'
+  if (context.routeParams?.receipt) {
+    checkout.value = { id: context.routeParams.receipt }
+    return recover()
+  }
+  try {
+    const saved = await request({
+      action: 'storage.local.get',
+      key: 'checkout',
+    })
+    if (saved.value) checkout.value = JSON.parse(saved.value)
+  } catch {
+    warning.value =
+      'Browser storage unavailable. Save your private receipt before paying.'
+  }
+  if (checkout.value) return recover()
+  page.value = await call('/view/' + key)
 })

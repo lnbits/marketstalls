@@ -74,14 +74,32 @@ async function management(frame) {
     .waitFor()
 }
 
-async function customer(frame) {
+async function customer(frame, width, page) {
   await frame.getByLabel('Quantity for Fixture').fill('1')
   await frame.getByLabel('Quantity for Coffee').fill('1')
   await frame.getByText('Subtotal · 32 SAT').waitFor()
+  const shipping = frame.getByLabel('Shipping zone', { exact: true })
+  await shipping.selectOption({ index: 1 })
+  await frame.getByText('Total · 43 SAT', { exact: true }).waitFor()
+  await shipping.selectOption({ index: 0 })
+  await frame.getByText('Total · 37 SAT', { exact: true }).waitFor()
   await frame.getByLabel('Name', { exact: true }).fill('Customer')
   await frame.getByLabel('Shipping address').fill('Test address')
   await frame.getByRole('button', { name: 'Create invoice' }).click()
-  await frame.getByText('Pay with Lightning').waitFor()
+  const pay = frame.getByText('Pay with Lightning', { exact: true })
+  await pay.waitFor()
+  const bolt11 = await frame.locator('details code').textContent()
+  const receipt = await frame.locator('code').last().textContent()
+  assert.equal(new URL(receipt).origin, base)
+  assert.ok(new URL(receipt).pathname.startsWith('/ext/marketstalls/r/'))
+  await page.reload()
+  await pay.waitFor()
+  assert.equal(await frame.locator('details code').textContent(), bolt11)
+  assert.equal(await frame.locator('code').last().textContent(), receipt)
+  await page.goto(receipt)
+  await pay.waitFor()
+  assert.equal(await frame.locator('details code').textContent(), bolt11)
+  await frame.getByText('37 sats', { exact: true }).waitFor()
 }
 
 try {

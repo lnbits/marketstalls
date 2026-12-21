@@ -121,6 +121,30 @@ async def run_tests(base):
                 )
             return result.json()
 
+        payer = (
+            (await api.post("/api/v1/wallet", json={"name": "Payer"}))
+            .raise_for_status()
+            .json()
+        )
+        (
+            await api.put(
+                "/users/api/v1/balance", json={"id": payer["id"], "amount": 5000}
+            )
+        ).raise_for_status()
+
+        async def pay(pr):
+            async with httpx.AsyncClient(
+                base_url=base,
+                headers={"X-Api-Key": payer["adminkey"]},
+                trust_env=False,
+                timeout=30,
+            ) as buyer:
+                (
+                    await buyer.post(
+                        "/api/v1/payments", json={"out": True, "bolt11": pr}
+                    )
+                ).raise_for_status()
+
         board = await call("GET", "/dashboard")
         assert "entries" in board, board
         data = dict(
@@ -134,7 +158,6 @@ async def run_tests(base):
             stock=5,
         )
         import nostr_sdk as nip
-        import time
         from contextlib import asynccontextmanager
 
         peer = nip.Keys.generate()
@@ -184,6 +207,23 @@ async def run_tests(base):
             "POST", "/manage", dict(action="zone", id=entry["id"], name="Local", cost=5)
         )
         zone = zones["shipping"][0]["id"]
+        additional = await call(
+            "POST",
+            "/manage",
+            dict(action="zone", id=entry["id"], name="Remote", cost=8),
+        )
+        remote = additional["shipping"][1]["id"]
+        await call(
+            "POST",
+            "/manage",
+            dict(
+                action="surcharge",
+                id=entry["id"],
+                product=product,
+                zone=remote,
+                extra=5,
+            ),
+        )
         items = [
             {"product_id": entry["id"], "quantity": 1},
             {"product_id": product, "quantity": 2},
@@ -197,6 +237,27 @@ async def run_tests(base):
                 signer = nip.NostrSigner.keys(peer)
                 target = nip.PublicKey.parse(entry["pubkey"])
                 assert [f[1]["kind"] for f in relay.sent[1:]] == [30017, 30018, 30018]
+
+                catalog_item = json.loads(relay.sent[-1][1]["content"])
+                assert catalog_item["shipping"] == [
+                    {"id": zone, "cost": 2},
+                    {"id": remote, "cost": 5},
+                ]
+
+                async def expect_field(table, field, value):
+                    async with asyncio.timeout(10):
+                        while (await call("GET", "/dashboard"))[table][0].get(
+                            field
+                        ) != value:
+                            await asyncio.sleep(0.1)
+
+                await expect_field("entries", "catalogState", "awaiting relay")
+                await relay.inbox.put(
+                    json.dumps(["OK", relay.sent[1][1]["id"], False, "blocked"])
+                )
+                await expect_field("entries", "catalogState", "rejected")
+                await relay.inbox.put(json.dumps(["EOSE", entry["id"]]))
+                await expect_field("entries", "subscription", "active")
                 req = {
                     "id": "order",
                     "type": 0,
@@ -260,11 +321,69 @@ async def run_tests(base):
                     "extension:" + EXT, user["id"]
                 )
                 assert len(jobs.data) == 1
+                await expect_field("entries", "catalogState", "stale")
+                await expect_field("orders", "delivery", "awaiting relay")
+                await relay.inbox.put(
+                    json.dumps(["OK", relay.sent[-1][1]["id"], False, "restricted"])
+                )
+                await expect_field("orders", "delivery", "rejected")
+                await relay.inbox.put(
+                    json.dumps(["CLOSED", entry["id"], "closed by relay"])
+                )
+                await expect_field("entries", "subscription", "rejected")
+                before = len(relay.sent)
+                await dispatch_wasm_schedule(jobs.data[0])
+                assert len(relay.sent) == before + 1 and relay.sent[-1][0] == "REQ"
+                await expect_field("entries", "subscription", "requested")
+                print(
+                    "Verified relay rejection, stale catalog and live socket resubscription",
+                    flush=True,
+                )
                 await outbound_websockets.stop(EXT)
                 old_count = len(relay.sent)
                 relay.close_code = None
                 await dispatch_wasm_schedule(jobs.data[0])
                 assert len(relay.sent) > old_count and relay.sent[-1][0] == "REQ"
+                await pay(message["payment_options"][0]["link"])
+                async with asyncio.timeout(10):
+                    while (await call("GET", "/dashboard"))["orders"][0][
+                        "status"
+                    ] != "paid":
+                        await asyncio.sleep(0.1)
+                await dispatch_wasm_schedule(jobs.data[0])
+                paid_message = json.loads(
+                    await signer.nip04_decrypt(target, relay.sent[-1][1]["content"])
+                )
+                assert paid_message["id"] == "order" and paid_message["paid"]
+                assert not paid_message["shipped"]
+                await expect_field("orders", "delivery", "awaiting relay")
+                await relay.inbox.put(
+                    json.dumps(["OK", relay.sent[-1][1]["id"], True, ""])
+                )
+                await expect_field("orders", "delivery", "accepted")
+                count = len(relay.sent)
+                await dispatch_wasm_schedule(jobs.data[0])
+                assert len(relay.sent) == count
+                await call(
+                    "POST",
+                    "/manage",
+                    dict(
+                        action="ship",
+                        id=entry["id"],
+                        order=orders[0]["id"],
+                        tracking="Sent",
+                    ),
+                )
+                shipped_message = json.loads(
+                    await signer.nip04_decrypt(target, relay.sent[-1][1]["content"])
+                )
+                assert (
+                    shipped_message["shipped"] and shipped_message["message"] == "Sent"
+                )
+                print(
+                    "Verified scheduled paid notification and shipping reply",
+                    flush=True,
+                )
                 await call("POST", "/manage", dict(action="disconnect", id=entry["id"]))
                 assert not (
                     await get_scheduled_jobs_paginated("extension:" + EXT, user["id"])
@@ -285,30 +404,74 @@ async def run_tests(base):
         assert "privateKey" not in shown and "socket" not in shown
         for bad in [
             dict(items=items, shipping_id="unknown"),
+            dict(items=items, shipping_id=zone, expectedTotal=1),
             dict(items=[items[0], items[0]], shipping_id=zone),
             dict(items=[dict(items[0], quantity=99)], shipping_id=zone),
         ]:
             assert (
                 await api.post(
                     url + "/submit/" + entry["id"],
-                    json=dict(name="Buyer", address="test", **bad),
+                    json=dict(
+                        name="Buyer",
+                        request=secrets.token_hex(18),
+                        address="test",
+                        **bad,
+                    ),
                 )
             ).status_code == 400
         assert (await call("GET", path))["products"] == shown["products"]
-        sale = await call(
-            "POST",
-            "/submit/" + entry["id"],
-            dict(
-                items=items,
-                shipping_id=zone,
-                address="test address",
-                tag="sample",
-                comment="Good",
-                name="buyer",
-                email="a@example.org",
-                sats=10,
-            ),
+        edit = dict(action="edit", id=entry["id"], title="x" * 513)
+        assert (await api.post(url + "/manage", json=edit)).status_code == 400
+        assert (await call("GET", path))["title"] == "Fixture"
+        for index, stock in enumerate([8, 14]):
+            p = shown["products"][index]
+            change = dict(
+                action="product",
+                id=entry["id"],
+                product=p["id"],
+                title=p["name"],
+                description=p["description"],
+                price=p["price"],
+                extra=p["extra"],
+                stock=stock,
+            )
+            assert (
+                await api.post(
+                    url + "/manage", json=dict(change, expectedStock=p["quantity"] + 1)
+                )
+            ).status_code == 400
+            await call("POST", "/manage", dict(change, expectedStock=p["quantity"]))
+        submit = "/submit/" + entry["id"]
+        purchase = dict(
+            items=items,
+            shipping_id=zone,
+            address="test address",
+            name="buyer",
+            contact="contact",
+            request=secrets.token_hex(18),
         )
+        assert await call(
+            "POST", submit, dict(request=purchase["request"], recoverOnly=True)
+        ) == {"status": "absent"}
+        sale, replay = await asyncio.gather(
+            call("POST", submit, purchase), call("POST", submit, purchase)
+        )
+        assert sale == replay
+        assert (await call("GET", path))["products"][0]["quantity"] == 7
+        assert len((await call("GET", "/dashboard"))["orders"]) == 2
+        for changes in [
+            dict(items=items[:1]),
+            dict(address="other"),
+            dict(name="other"),
+        ]:
+            assert (
+                await api.post(url + submit, json=dict(purchase, **changes))
+            ).status_code == 400
+        assert (
+            await call(
+                "POST", submit, dict(request=purchase["request"], recoverOnly=True)
+            )
+        ) == {"status": "pending", "id": sale["id"]}
         assert sale["pr"] and sale["amount"] == 59, sale
         for act in ["release", "ship"]:
             assert (
@@ -319,27 +482,7 @@ async def run_tests(base):
             ).status_code == 400
         status = await call("GET", "/receipt/" + sale["id"])
         assert status["status"] == "pending", status
-        payer = (
-            (await api.post("/api/v1/wallet", json={"name": "Payer"}))
-            .raise_for_status()
-            .json()
-        )
-        (
-            await api.put(
-                "/users/api/v1/balance", json={"id": payer["id"], "amount": 5000}
-            )
-        ).raise_for_status()
-        async with httpx.AsyncClient(
-            base_url=base,
-            headers={"X-Api-Key": payer["adminkey"]},
-            trust_env=False,
-            timeout=30,
-        ) as buyer:
-            (
-                await buyer.post(
-                    "/api/v1/payments", json={"out": True, "bolt11": sale["pr"]}
-                )
-            ).raise_for_status()
+        await pay(sale["pr"])
         for attempt in range(25):
             status = await call("GET", "/receipt/" + sale["id"])
             if status["status"] == "paid":
@@ -355,6 +498,103 @@ async def run_tests(base):
         assert shipped["status"] == "shipped"
         assert (await call("GET", "/receipt/" + sale["id"]))["tracking"] == "Ready"
         print("Verified settlement and stable receipt", EXT, flush=True)
+        # Simulate interruption after the wallet created its invoice, before
+        # the component could save its hash. Never create a replacement.
+        from lnbits.core.services.payments import create_payment_request
+        from lnbits.core.crud.payments import get_standalone_payment
+
+        lost = []
+
+        async def interrupted(*args, **kwargs):
+            payment = await create_payment_request(*args, **kwargs)
+            lost.append(payment)
+            raise ValueError("Simulated interruption after invoice creation")
+
+        async def interrupted_order():
+            attempt = dict(purchase, request=secrets.token_hex(18))
+            with patch(
+                "lnbits.core.services.payments.create_payment_request", interrupted
+            ):
+                assert (await api.post(url + submit, json=attempt)).is_error
+            assert (await api.post(url + submit, json=attempt)).status_code == 400
+            saved = await call(
+                "POST", submit, dict(request=attempt["request"], recoverOnly=True)
+            )
+            assert saved["status"] == "issuing", saved
+            return dict(action="reconcile", id=entry["id"], order=saved["id"])
+
+        recovery = await interrupted_order()
+        previous = next(
+            row
+            for row in (await call("GET", "/dashboard"))["orders"]
+            if row["id"] == sale["id"]
+        )
+        # An invoice for a different order with the same amount is insufficient.
+        assert (
+            await api.post(url + "/manage", json=dict(recovery, hash=previous["hash"]))
+        ).is_error
+        assert (await call("GET", "/receipt/" + recovery["order"]))[
+            "status"
+        ] == "issuing"
+        bound = await call(
+            "POST", "/manage", dict(recovery, hash=lost[-1].payment_hash)
+        )
+        assert bound == {"status": "pending", "amount": 59}
+        await pay(lost[-1].bolt11)
+        assert (await call("POST", "/manage", recovery))["status"] == "paid"
+        # A trusted event can also recover an interrupted payment directly.
+        auto = await interrupted_order()
+        await pay(lost[-1].bolt11)
+        async with asyncio.timeout(10):
+            while (await call("GET", "/receipt/" + auto["order"]))["status"] != "paid":
+                await asyncio.sleep(0.1)
+        assert len(lost) == 2
+        print(
+            "Verified interrupted issuance, source checks, event and owner recovery",
+            flush=True,
+        )
+
+        # A simulated definitive wallet failure followed by a real FakeWallet
+        # settlement must require a new inventory check before shipping.
+        late = await call("POST", submit, dict(purchase, request=secrets.token_hex(18)))
+        late_action = dict(id=entry["id"], order=late["id"])
+        held = (await call("GET", path))["products"]
+
+        async def failed_status(*args, **kwargs):
+            payment = await get_standalone_payment(*args, **kwargs)
+            if payment and payment.extra.get("source_id") == late["id"]:
+                return payment.model_copy(update={"status": "failed"})
+            return payment
+
+        with patch("lnbits.core.crud.payments.get_standalone_payment", failed_status):
+            assert (await call("GET", "/receipt/" + late["id"])) == {
+                "status": "failed",
+                "amount": 59,
+            }
+            await call("POST", "/manage", dict(late_action, action="release"))
+            assert (
+                await api.post(
+                    url + "/manage", json=dict(late_action, action="release")
+                )
+            ).status_code == 400
+        assert (await call("GET", path))["products"][0]["quantity"] == held[0][
+            "quantity"
+        ] + 1
+        await pay(late["pr"])
+        assert (await call("GET", "/receipt/" + late["id"]))["status"] == "late"
+        assert (
+            await api.post(url + "/manage", json=dict(late_action, action="ship"))
+        ).status_code == 400
+        await call("POST", "/manage", dict(late_action, action="accept-late"))
+        assert (await call("GET", path))["products"] == held
+        assert (
+            await api.post(
+                url + "/manage", json=dict(late_action, action="accept-late")
+            )
+        ).status_code == 400
+        print(
+            "Verified failed invoice release and late payment stock guard", flush=True
+        )
         print("Verified owner and public routes", EXT, flush=True)
         browser = await asyncio.create_subprocess_exec(
             "node",

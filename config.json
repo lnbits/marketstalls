@@ -124,12 +124,20 @@
       "description": "Verify payment before fulfillment."
     },
     {
+      "id": "wallet.payments.refresh",
+      "description": "Reconcile a recorded incoming invoice on the owner's request."
+    },
+    {
+      "id": "ui.storage.local",
+      "description": "Recover the private checkout reference after a reload."
+    },
+    {
       "id": "websocket.connect",
       "description": "Connect to the configured public Nostr relay."
     },
     {
       "id": "scheduler.user",
-      "description": "Restore the owner's named relay connection after disconnects or restart.",
+      "description": "Restore the owner's relay connection and send queued paid order updates.",
       "policies": [
         {
           "handler": "maintain",

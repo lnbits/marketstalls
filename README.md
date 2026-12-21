@@ -1,18 +1,26 @@
 # Market Stalls
 
-Rust WASM migration of [lnbits/nostrmarket](https://github.com/lnbits/nostrmarket/tree/50e5e00e7449582257d2dbb6c59ea88f342a1f68) for LNbits [dev 65ac92cb](https://github.com/lnbits/lnbits/commit/65ac92cb83845e841560c122f2f4f53720c8f9ae). Use an isolated FakeWallet instance and disposable test data. No Python database import, registry change or release is included.
+Rust WASM migration of [lnbits/nostrmarket](https://github.com/lnbits/nostrmarket/tree/50e5e00e7449582257d2dbb6c59ea88f342a1f68) for LNbits [dev 19b80723](https://github.com/lnbits/lnbits/commit/19b80723d1bc3a4207b03efc76819c7825fedb83). Use an isolated FakeWallet instance and disposable test data. No Python database import, registry change or release is included.
 
 ## Stalls and orders
 
-Create a stall with a Lightning wallet and an initial product. Add products with quantities, descriptions, categories, image URLs and per-item shipping costs. Set up shipping zones with a base fee, then connect to publish the stall and active products. Re-publish changes with the same button. A named public WSS connection and a per-user schedule maintain the subscription. Disconnect removes that schedule.
+Create a stall with a Lightning wallet and an initial product. Add product descriptions, prices, quantities, categories and image URLs. Each shipping zone has a base fee. A product can have a default per-unit surcharge and a separate override for each zone. The storefront shows the selected total, and the server computes the price independently before reserving stock. A stale stock edit is rejected.
 
-A customer can use the storefront or submit an encrypted NIP-15 order. The server validates all products and the shipping zone, computes the total and reserves stock in a transaction. The saved order identifies the customer and stall. Repeating an encrypted order reference returns its existing pending invoice. Confirmed payments can be marked shipped with a tracking message. Send status repeats the encrypted notification. Only an authoritative failed invoice allows stock release. An interrupted issuing record requires manual reconciliation.
+Choose **Connect and publish** to send the signed stall and product catalog to the configured public WSS relay. A user schedule restores the named connection and requests a new subscription after a relay closes one. **Disconnect** removes the schedule. The dashboard distinguishes outstanding messages from positive and negative relay acknowledgments. A positive acknowledgment confirms relay acceptance only. Changes to products, stock and shipping mark the catalog stale. Review the changes and publish again.
+
+## Checkout and recovery
+
+The storefront stores a private checkout reference through LNbits' browser bridge. Reloading recovers the original invoice or receipt without storing the customer's address in that browser record. Keep the receipt link private. If browser storage is unavailable, save the link manually. A checkout reference is bound to the stall, customer details, cart and shipping choice. Reusing the reference with different details is rejected. Encrypted NIP-15 orders are also bound to the sender's public key and order reference.
+
+The extension commits the order, reference and inventory reservation together before requesting an invoice. An interrupted attempt stays reserved. Match the order ID to the incoming payment's source in the wallet and enter its hash under **Reconcile invoice**. LNbits checks the extension, owner, wallet and source binding, and the extension checks the amount. A trusted payment event can also recover the order. The extension never issues another invoice to resolve an uncertain result. If no matching payment exists, the merchant must investigate the held reservation. A recovered hash alone cannot reconstruct a lost BOLT11 invoice.
+
+Use **Check settlement** for an owner-initiated wallet refresh. **Release failed order** requires a definitive failure. A later payment is flagged for review and cannot be shipped until the owner reserves available stock again. The owner's schedule sends queued encrypted confirmations, up to two per minute per connected stall. A shipment can include tracking information. Check rejected or uncertain delivery attempts before using **Resend invoice** or **Send status**.
 
 ## Test coverage and limits
 
-A simulated relay and SDK client check signed catalog publication, encrypted multi-item orders, shipping totals, replay under the same and a new envelope and scheduler reconnection. FakeWallet and Chromium cover inventory checks, public checkout, settlement and shipment. Live relays, independent marketplace clients and external currency rates remain unverified.
+A simulated relay and SDK client check catalog publication, encrypted multi-item orders, replay, rejection, acknowledgments, scheduled reconnection and encrypted payment and shipping updates. FakeWallet tests exercise concurrent checkout, stale edits, lost invoice responses, wrong-source rejection, owner and event recovery, failure, late settlement and shipment. Chromium checks the owner page, cart, shipping totals, receipt reload and direct receipt link at 1440 and 390 pixels.
 
-Each stall has its own generated identity in private extension storage and one configured relay. Use disposable keys only. Catalogs support 25 products, 12 shipping zones and whole-unit prices. This version does not implement a separate customer chat inbox, merchant-wide profile synchronization, historic relay import or automatic replies for individual products. Pending stock needs owner review when a payment fails. The extension requires admin approval for outbound WebSockets.
+Each stall has one generated identity in private extension storage and one configured relay. Use disposable keys only. Catalogs support 25 products, 12 shipping zones and whole-unit prices. Remaining Python workflows include merchant key import, shared merchant profiles across stalls, merchant deletion on relays, a customer chat inbox, historical order import, invoice replacement and automatic replies for individual products. Zone changes currently require removing and recreating the zone. The extension requires admin approval for outbound WebSockets. Live relays, independent marketplace clients and external currency rates remain unverified.
 
 ## Build and verification
 
