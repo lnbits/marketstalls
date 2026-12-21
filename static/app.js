@@ -121,6 +121,7 @@ function form(spec, submit, handler, initial = {}) {
       }
       if (kind === 'checkbox') props.checked = initial[name] === true
       if (kind === 'number') props.min = 0
+      if (['price', 'extra', 'cost'].includes(name)) props.step = '0.001'
       const input = options
         ? h(
             'select',
@@ -398,6 +399,15 @@ function entry(e) {
       ...(e.shipping || []).map((z) =>
         h('div', [
           note(z.name + ' · ' + z.cost + ' ' + e.currency),
+          h('details', [
+            h('summary', 'Edit zone · ' + z.name),
+            form(
+              'name cost:number countries',
+              'Save shipping zone',
+              (data) => change('zone', { ...data, zone: z.id, previous: z }),
+              { ...z, countries: z.countries.join(', ') },
+            ),
+          ]),
           button('Remove zone', () => change('remove-zone', { zone: z.id })),
         ]),
       ),
@@ -423,7 +433,7 @@ function record(o) {
           ' × ' +
           line.name +
           ' · ' +
-          (line.price + line.extra) * line.quantity +
+          (line.subtotal ?? (line.price + line.extra) * line.quantity) +
           ' ' +
           o.details.currency,
       ),
@@ -614,11 +624,15 @@ function customerPage() {
   const lines = (p.products || [])
     .map((x) => ({ product_id: x.id, quantity: cart.value[x.id] || 0 }))
     .filter((l) => l.quantity > 0)
-  const price = (p.products || []).reduce(
-    (sum, x) => sum + (x.price + shipping(x)) * (cart.value[x.id] || 0),
+  const unit = p.scale || 1
+  const minor = (value) => Math.round(value * unit)
+  const subtotal = (p.products || []).reduce(
+    (sum, x) =>
+      sum + (minor(x.price) + minor(shipping(x))) * (cart.value[x.id] || 0),
     0,
   )
-  const total = price + (zone?.cost ?? 0)
+  const price = subtotal / unit
+  const total = (subtotal + minor(zone?.cost ?? 0)) / unit
   return [
     card(
       h('h2', p.title),

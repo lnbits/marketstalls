@@ -214,6 +214,7 @@ fn public(e: &V) -> V {
         }
     }
     if let Some(products) = e["products"].as_array() {
+        out["scale"] = json!(scale(e));
         out["products"] = json!(
             products
                 .iter()
@@ -288,7 +289,83 @@ fn validate_title(v: &V) -> Res<&str> {
     }
     Ok(name)
 }
-fn product(v: &V, key: &str) -> Res {
+// Keep catalog and NIP-15 prices in the selected major unit. Match the
+// zero/three-place exceptions from LNbits' fiat adapter for arithmetic.
+fn scale(e: &V) -> u64 {
+    match text(e, "currency") {
+        "" | "SAT" | "BIF" | "CLP" | "DJF" | "GNF" | "JPY" | "KMF" | "KRW" | "MGA" | "PYG"
+        | "RWF" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" | "ISK" | "UGX" => 1,
+        "BHD" | "JOD" | "KWD" | "OMR" | "TND" => 1000,
+        _ => 100,
+    }
+}
+fn minor(value: &V, unit: u64) -> Res<u64> {
+    let raw = match value {
+        V::String(s) => s.clone(),
+        V::Number(n) => n.to_string(),
+        _ => return Err("Use a decimal amount"),
+    };
+    let (main, fraction) = raw.split_once('.').unwrap_or((&raw, ""));
+    let fraction = fraction.trim_end_matches('0');
+    let digits = unit.ilog10() as usize;
+    if main.is_empty()
+        || fraction.len() > digits
+        || !main
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err("Invalid amount or too many decimal places");
+    }
+    let sub = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u64>().map_err(|_| "Invalid fraction")?
+            * 10u64.pow((digits - fraction.len()) as u32)
+    };
+    main.parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .and_then(|n| n.checked_add(sub))
+        .ok_or("Amount too large")
+}
+fn nominal(amount: u64, unit: u64) -> V {
+    if amount.is_multiple_of(unit) {
+        json!(amount / unit)
+    } else {
+        json!(amount as f64 / unit as f64)
+    }
+}
+fn catalog_price(v: &V, unit: u64, allow_zero: bool) -> Res {
+    let n = minor(v, unit)?;
+    if n > 1_000_000_000 * unit || (!allow_zero && n == 0) {
+        return Err("Price out of range");
+    }
+    Ok(nominal(n, unit))
+}
+#[test]
+fn currency_arithmetic_uses_exact_minor_units() {
+    let e = json!({"currency":"USD","products":[{"id":"a","active":true,"price":0.1,"quantity":3,"extra":0.2}],"shipping":[{"id":"z","cost":0.19}]});
+    let (n, _) = quote(&e, &json!([{"product_id":"a","quantity":3}]), "z").unwrap();
+    assert_eq!(n, 109);
+    assert_eq!(nominal(n, 100), json!(1.09));
+    assert_eq!(
+        minor(&json!(1.005), scale(&json!({"currency":"KWD"}))),
+        Ok(1005)
+    );
+    assert!(minor(&json!(0.1), scale(&json!({"currency":"JPY"}))).is_err());
+    assert!(minor(&json!(1.1), scale(&json!({"currency":"SAT"}))).is_err());
+    for x in [
+        json!("NaN"),
+        json!("1e6"),
+        json!(-1),
+        json!(1.234),
+        json!(u64::MAX),
+    ] {
+        assert!(minor(&x, 100).is_err());
+    }
+}
+fn product(v: &V, key: &str, unit: u64) -> Res {
     let name = validate_title(v)?;
     let image = text(v, "image");
     if !image.is_empty()
@@ -304,12 +381,13 @@ fn product(v: &V, key: &str) -> Res {
     if image.len() > 512 || text(v, "categories").len() > 200 {
         return Err("Product details too long");
     }
-    let extra = num(v, "extra");
-    if extra > 1_000_000_000 {
-        return Err("Invalid shipping surcharge");
-    }
+    let extra = if v["extra"].is_null() {
+        json!(0)
+    } else {
+        catalog_price(&v["extra"], unit, true)?
+    };
     Ok(
-        json!({"id":key,"name":name,"description":text(v,"description"),"price":bounded(v,"price",1_000_000_000)?,
+        json!({"id":key,"name":name,"description":text(v,"description"),"price":catalog_price(&v["price"],unit,false)?,
         "quantity":num(v,"stock").min(1_000_000),"active":true,"extra":extra,
         "categories":text(v,"categories").split(',').map(str::trim).filter(|s|!s.is_empty()).collect::<Vec<_>>(),
         "images":if image.is_empty(){vec![]}else{vec![image]}}),
@@ -329,7 +407,7 @@ fn configure(e: &mut V, v: &V) -> Res<()> {
         return Err("Unsupported currency");
     }
     e["currency"] = json!(currency);
-    e["products"] = json!([product(v, field(e, "id")?)?]);
+    e["products"] = json!([product(v, field(e, "id")?, scale(e))?]);
     e["shipping"] = json!([]);
     catalog_changed(e);
     identity(e, v)
@@ -341,13 +419,16 @@ fn catalog_changed(e: &mut V) {
     e["catalogState"] = json!("stale");
     e["catalogEvents"] = json!([]);
 }
-fn shipping_cost(p: &V, zone: &str) -> u64 {
+fn shipping_cost(p: &V, zone: &str) -> V {
     if zone.is_empty() {
-        return 0;
+        json!(0)
+    } else if !p["shippingCosts"][zone].is_null() {
+        p["shippingCosts"][zone].clone()
+    } else if p["extra"].is_null() {
+        json!(0)
+    } else {
+        p["extra"].clone()
     }
-    p["shippingCosts"][zone]
-        .as_u64()
-        .unwrap_or_else(|| num(p, "extra"))
 }
 fn publish(e: &V) -> Res {
     let key = field(e, "id")?;
@@ -730,12 +811,12 @@ fn admin(v: V) -> Res {
                     if v["expectedStock"] != p["quantity"] {
                         return Err("Stock changed, refresh before saving");
                     }
-                    let mut replacement = product(&v, field(&v, "product")?)?;
+                    let mut replacement = product(&v, field(&v, "product")?, scale(&e))?;
                     replacement["shippingCosts"] = p["shippingCosts"].clone();
                     *p = replacement;
                 }
             } else if v["action"] == "product" && list.len() < 25 {
-                list.push(product(&v, &id())?)
+                list.push(product(&v, &id(), scale(&e))?)
             } else {
                 return Err("Invalid product or catalog full");
             }
@@ -758,11 +839,7 @@ fn admin(v: V) -> Res {
                     costs.remove(zone);
                 }
             } else {
-                let extra = v["extra"]
-                    .as_u64()
-                    .filter(|n| *n <= 1_000_000_000)
-                    .ok_or("Invalid shipping surcharge")?;
-                p["shippingCosts"][zone] = json!(extra);
+                p["shippingCosts"][zone] = catalog_price(&v["extra"], scale(&e), true)?;
             }
             catalog_changed(row);
             Ok(())
@@ -780,17 +857,28 @@ fn admin(v: V) -> Res {
                 }
                 return Ok(());
             }
-            let cost = v["cost"]
-                .as_u64()
-                .filter(|n| *n <= 1_000_000_000)
-                .ok_or("Invalid cost")?;
-            if zones.len() >= 12
-                || text(&v, "name").len() > 120
-                || text(&v, "countries").len() > 300
-            {
-                return Err("Shipping limit reached");
+            let cost = catalog_price(&v["cost"], scale(&e), true)?;
+            if text(&v, "name").len() > 120 || text(&v, "countries").len() > 300 {
+                return Err("Shipping details too long");
             }
-            zones.push(json!({"id":id(),"name":field(&v,"name")?,"cost":cost,"countries":text(&v,"countries").split(',').map(str::trim).filter(|x|!x.is_empty()).collect::<Vec<_>>()}));
+            let mut zone = json!({"name":field(&v,"name")?,"cost":cost,"countries":text(&v,"countries").split(',').map(str::trim).filter(|x|!x.is_empty()).collect::<Vec<_>>()});
+            if !v["zone"].is_null() {
+                let current = zones
+                    .iter_mut()
+                    .find(|z| z["id"] == v["zone"])
+                    .ok_or("Unknown shipping zone")?;
+                if *current != v["previous"] {
+                    return Err("Shipping zone changed, refresh before saving");
+                }
+                zone["id"] = current["id"].clone();
+                *current = zone;
+            } else {
+                if zones.len() >= 12 {
+                    return Err("Shipping limit reached");
+                }
+                zone["id"] = json!(id());
+                zones.push(zone);
+            }
             Ok(())
         })?)),
         "ship" => {
@@ -828,16 +916,15 @@ fn quote(e: &V, items: &V, zone: &str) -> Res<(u64, Vec<V>)> {
         .ok_or("Choose at least one product")?;
     let products = catalog(e)?;
     let zones = e["shipping"].as_array().ok_or("Invalid shipping")?;
+    let unit = scale(e);
     let mut total = if zones.is_empty() && zone.is_empty() {
         0
     } else {
-        num(
-            zones
-                .iter()
-                .find(|z| z["id"] == zone)
-                .ok_or("Choose a shipping zone")?,
-            "cost",
-        )
+        let zone = zones
+            .iter()
+            .find(|z| z["id"] == zone)
+            .ok_or("Choose a shipping zone")?;
+        minor(&zone["cost"], unit)?
     };
     let mut lines: Vec<V> = vec![];
     for item in list {
@@ -854,12 +941,16 @@ fn quote(e: &V, items: &V, zone: &str) -> Res<(u64, Vec<V>)> {
             return Err("Insufficient stock");
         }
         let extra = shipping_cost(p, zone);
-        let cost = num(p, "price")
-            .checked_add(extra)
+        let cost = minor(&p["price"], unit)?
+            .checked_add(minor(&extra, unit)?)
             .and_then(|n| n.checked_mul(qty))
             .ok_or("Invalid price")?;
         total = total.checked_add(cost).ok_or("Invalid total")?;
-        lines.push(json!({"product_id":key,"name":p["name"],"price":p["price"],"quantity":qty,"extra":extra}));
+        // Preserve precision through the browser and the host f64 conversion.
+        if total > (1u64 << 52) - 1 {
+            return Err("Total too large");
+        }
+        lines.push(json!({"product_id":key,"name":p["name"],"price":p["price"],"quantity":qty,"extra":extra,"subtotal":nominal(cost,unit)}));
     }
     Ok((total, lines))
 }
@@ -869,7 +960,8 @@ fn checkout(e: &V, v: &V, mut details: V) -> Res {
         return Err("Catalog withdrawn");
     }
     let (price, lines) = quote(e, &v["items"], zone)?;
-    if !v["expectedTotal"].is_null() && v["expectedTotal"] != price {
+    let unit = scale(e);
+    if !v["expectedTotal"].is_null() && minor(&v["expectedTotal"], unit)? != price {
         return Err("Price changed, refresh before ordering");
     }
     if !zone.is_empty() {
@@ -878,14 +970,16 @@ fn checkout(e: &V, v: &V, mut details: V) -> Res {
     details["shipping_id"] = json!(zone);
     details["items"] = json!(lines);
     details["currency"] = e["currency"].clone();
-    details["total"] = json!(price);
+    details["totalMinor"] = json!(price);
+    details["scale"] = json!(unit);
+    details["total"] = nominal(price, unit);
     let sats = if e["currency"] == "SAT" {
         price
     } else {
         lnbits::extension::utils_currencies::fiat_to_sats(
             &lnbits::extension::utils_currencies::Conversion {
                 currency: field(e, "currency")?.into(),
-                amount: price as f64,
+                amount: price as f64 / unit as f64,
             },
         )
         .amount_sat

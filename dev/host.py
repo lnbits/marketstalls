@@ -751,12 +751,84 @@ async def run_tests(base):
             "Verified failed invoice release and late payment stock guard", flush=True
         )
         print("Verified owner and public routes", EXT, flush=True)
+        # Exact major-unit inputs are converted to integer minor units before
+        # addition. Existing invoices retain their original price and quantity.
+        fiat = await call(
+            "POST",
+            "/manage",
+            dict(data, title="Soda", currency="USD", price=0.1, extra=0.2, stock=10),
+        )
+        fid = fiat["id"]
+        fiat_url = "/submit/" + fid
+        view_url = "/view/" + fid
+        new_zone = await call(
+            "POST", "/manage", dict(action="zone", id=fid, name="Local", cost=0.19)
+        )
+        first = new_zone["shipping"][0]
+        challenge = dict(
+            name="Buyer",
+            request=secrets.token_hex(18),
+            address="Test",
+            shipping_id=first["id"],
+            items=[dict(product_id=fid, quantity=3)],
+            expectedTotal=1.09,
+        )
+        with patch(
+            "lnbits.core.wasm_ext.api.utils.fiat_amount_as_satoshis",
+            side_effect=ValueError("Simulated unavailable rate"),
+        ):
+            assert (await api.post(url + fiat_url, json=challenge)).is_error
+        assert (await call("GET", view_url))["products"][0]["quantity"] == 10
+        assert await call(
+            "POST", fiat_url, dict(request=challenge["request"], recoverOnly=True)
+        ) == {"status": "absent"}
+        original = await call("POST", fiat_url, challenge)
+        assert original["amount"] == 1090
+        edit_zone = dict(
+            action="zone",
+            id=fid,
+            zone=first["id"],
+            previous=first,
+            name="Local pickup",
+            countries="US, CA",
+            cost=0.29,
+        )
+        assert (
+            await api.post(url + "/manage", json=dict(edit_zone, cost=0.291))
+        ).status_code == 400
+        assert (await call("GET", view_url))["shipping"] == [first]
+        edited_zone = (await call("POST", "/manage", edit_zone))["shipping"][0]
+        assert edited_zone == dict(
+            first, name="Local pickup", countries=["US", "CA"], cost=0.29
+        )
+        assert (
+            await api.post(url + "/manage", json=dict(edit_zone, cost=0.39))
+        ).status_code == 400
+        assert (await call("GET", view_url))["shipping"] == [edited_zone]
+        assert await call("POST", fiat_url, challenge) == original
+        fresh = dict(challenge, request=secrets.token_hex(18))
+        assert (await api.post(url + fiat_url, json=fresh)).status_code == 400
+        assert (await call("GET", view_url))["products"][0]["quantity"] == 7
+        updated = await call("POST", fiat_url, dict(fresh, expectedTotal=1.19))
+        assert updated["amount"] == 1190
+        assert (await call("GET", view_url))["products"][0]["quantity"] == 4
+        saved_orders = {o["id"]: o for o in (await call("GET", "/dashboard"))["orders"]}
+        assert saved_orders[original["id"]]["details"]["totalMinor"] == 109
+        assert saved_orders[updated["id"]]["details"]["totalMinor"] == 119
+        print(
+            "Verified decimal quotes, rate failure, stale zone rollback and original invoice preservation",
+            flush=True,
+        )
         browser = await asyncio.create_subprocess_exec(
             "node",
             "dev/browser.mjs",
             cwd=ROOT,
             env=dict(
-                os.environ, BASE_URL=base, ADMIN_TOKEN=token, ENTRY_ID=entry["id"]
+                os.environ,
+                BASE_URL=base,
+                ADMIN_TOKEN=token,
+                ENTRY_ID=entry["id"],
+                FIAT_ID=fid,
             ),
         )
         if await browser.wait():

@@ -4,7 +4,9 @@ Rust WASM migration of [lnbits/nostrmarket](https://github.com/lnbits/nostrmarke
 
 ## Stalls and orders
 
-Create a stall with a Lightning wallet and an initial product. Add product descriptions, prices, quantities, categories and image URLs. Each shipping zone has a base fee. A product can have a default per-unit surcharge and a separate override for each zone. The storefront shows the selected total, and the server computes the price independently before reserving stock. A stale stock edit is rejected.
+Create a stall with a Lightning wallet and an initial product. Add product descriptions, prices, quantities, categories and image URLs. Each shipping zone has a base fee. A product can have a default per-unit surcharge and a separate override for each zone. The storefront shows the selected total, and the server computes the price independently before reserving stock. Editing a zone preserves its ID and product overrides. Stale stock and zone edits are rejected.
+
+Prices and shipping charges use the stall currency. The extension adds integer minor units, checks the customer's total and converts the final amount once using the LNbits exchange rate. SAT and whole-unit currencies require integer prices. Most fiat currencies use two decimal places. BHD, JOD, KWD, OMR and TND allow three. Orders keep the original amount, line items and invoice even if a zone, price or exchange rate changes later. A failed conversion reserves no inventory.
 
 Choose **Connect and publish** to send the signed stall and product catalog to the configured public WSS relay. A user schedule restores the named connection and requests a new subscription after a relay closes one. **Disconnect** removes the schedule. The dashboard distinguishes outstanding messages from positive and negative relay acknowledgments. A positive acknowledgment confirms relay acceptance only. Changes to products, stock and shipping mark the catalog stale. Review the changes and publish again.
 
@@ -24,9 +26,9 @@ Use **Check settlement** for an owner-initiated wallet refresh. **Release failed
 
 ## Test coverage and limits
 
-A simulated relay and SDK client check signed catalogs, profiles and removal requests, encrypted multi-item orders, replay, rejection, acknowledgments, scheduled reconnection, private conversations, product replies and encrypted payment and shipping updates. FakeWallet tests exercise concurrent checkout, stale edits, lost invoice responses, wrong-source rejection, owner and event recovery, failure, late settlement and shipment. Chromium checks the owner page, customer conversation, cart, shipping totals, receipt reload and direct receipt link at 1440 and 390 pixels.
+A simulated relay and SDK client check signed catalogs, profiles and removal requests, encrypted multi-item orders, replay, rejection, acknowledgments, scheduled reconnection, private conversations, product replies and encrypted payment and shipping updates. FakeWallet tests exercise concurrent checkout, fractional USD totals, simulated rate failure, stale zone rollback, preserved invoices and stock guards, lost invoice responses, wrong-source rejection, owner and event recovery, failure, late settlement and shipment. Chromium checks the owner page, customer conversation, cart, shipping totals in sats and USD, receipt reload and direct receipt link at 1440 and 390 pixels.
 
-Each stall has one generated identity in private extension storage and one configured relay. Use disposable keys only. Catalogs support 25 products, 12 shipping zones and whole-unit prices. Remaining Python workflows include merchant key import, shared merchant profiles across stalls, remote customer profile refresh, historical order import and invoice replacement. Zone changes currently require removing and recreating the zone. The extension requires admin approval for outbound WebSockets. Live relays, independent marketplace clients and external currency rates remain unverified.
+Each stall has one generated identity in private extension storage and one configured relay. Use disposable keys only. Catalogs support 25 products and 12 shipping zones. Remaining Python workflows include merchant key import, shared merchant profiles across stalls, remote customer profile refresh, historical order import and invoice replacement. The extension requires admin approval for outbound WebSockets. Live relays, independent marketplace clients and external currency rates remain unverified.
 
 ## Build and verification
 

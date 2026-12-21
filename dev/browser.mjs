@@ -60,7 +60,10 @@ async function visit(path, width, owner, exercise) {
 
 async function management(frame) {
   await frame.getByText('Fixture', { exact: true }).first().waitFor()
-  await frame.getByRole('button', { name: 'Customer inbox' }).click()
+  const fixture = frame
+    .getByRole('heading', { name: 'Fixture', exact: true })
+    .locator('..')
+  await fixture.getByRole('button', { name: 'Customer inbox' }).click()
   await frame
     .getByRole('button', { name: /Open conversation/ })
     .first()
@@ -68,15 +71,15 @@ async function management(frame) {
   await frame.getByText('Is collection available?', { exact: true }).waitFor()
   await frame.getByText('Thanks for buying coffee', { exact: true }).waitFor()
   await frame.getByRole('button', { name: 'Back to stalls' }).click()
-  await frame
+  await fixture
     .getByRole('button', { name: 'Pause', exact: true })
     .first()
     .click()
-  await frame
+  await fixture
     .getByRole('button', { name: 'Resume', exact: true })
     .first()
     .click()
-  await frame
+  await fixture
     .getByRole('button', { name: 'Pause', exact: true })
     .first()
     .waitFor()
@@ -111,10 +114,20 @@ async function customer(frame, width, page) {
   await frame.getByText('37 sats', { exact: true }).waitFor()
 }
 
+async function fiat(frame) {
+  await frame.getByLabel('Quantity for Soda').fill('1')
+  await frame.getByText('Subtotal · 0.3 USD', { exact: true }).waitFor()
+  await frame.getByText('Total · 0.59 USD', { exact: true }).waitFor()
+  await frame.getByLabel('Name', { exact: true }).fill('USD buyer')
+  await frame.getByLabel('Shipping address').fill('US')
+  await frame.getByRole('button', { name: 'Create invoice' }).click()
+  await frame.getByText('590 sats', { exact: true }).waitFor()
+}
 try {
   for (const width of [1440, 390]) {
     const prefix = '/ext/' + config.id
     await visit(prefix, width, true, management)
+    await visit(prefix + '/p/' + process.env.FIAT_ID, width, false, fiat)
     if (config.ui_routes.some((route) => route.path.includes('/p/')))
       await visit(prefix + '/p/' + id, width, false, customer)
   }
