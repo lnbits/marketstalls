@@ -5,7 +5,7 @@ const { app, title, fields, customer, notice } = {
   app: 'marketstalls',
   title: 'Market Stalls',
   fields:
-    'title description wallet:wallet price:number:100 stock:number:10 relay:url currency:text:SAT',
+    'title description wallet:wallet price:number:100 stock:number:10 relay:url currency:text:SAT importKey:password',
   customer: 'name',
   notice:
     'For testing, use an isolated FakeWallet and a test relay. Published catalogs are public.',
@@ -46,6 +46,8 @@ const button = (label, fn) =>
     label,
   )
 const labels = {
+  importKey: 'Optional disposable merchant key (hex or nsec)',
+  signedEvent: 'Signed NIP-04 order event JSON',
   price: 'Unit price',
   stock: 'Available quantity',
   relay: 'Relay (wss://)',
@@ -93,6 +95,7 @@ function form(spec, submit, handler, initial = {}) {
         required:
           kind !== 'checkbox' &&
           ![
+            'importKey',
             'label',
             'text',
             'display_name',
@@ -166,7 +169,12 @@ function form(spec, submit, handler, initial = {}) {
                   : field.value
         }
         run(async () => {
-          await handler(values)
+          try {
+            await handler(values)
+          } finally {
+            for (const secret of node.querySelectorAll('input[type=password]'))
+              secret.value = ''
+          }
         })
       },
     },
@@ -309,6 +317,15 @@ function entry(e) {
       note('Review the catalog and publish the latest changes.'),
     button(e.active ? 'Pause' : 'Resume', () => change('toggle')),
     e.active && [
+      h('details', [
+        h('summary', 'Restore an old order'),
+        note(
+          'Paste a signed customer event from before this stall was created. Restored orders are read-only and have no verified payment or stock reservation.',
+        ),
+        form('signedEvent', 'Restore order', (data) =>
+          change('restore-order', data),
+        ),
+      ]),
       e.withdrawn &&
         note('Storefront withdrawn. Republishing reopens checkout.'),
       button(e.withdrawn ? 'Republish and reopen' : 'Connect and publish', () =>
@@ -440,6 +457,13 @@ function entry(e) {
   )
 }
 function record(o) {
+  if (o.status === 'archived')
+    return card(
+      h('strong', 'Archived order · ' + o.details.reference),
+      note('Payment unverified · No stock reserved'),
+      note(new Date(o.created * 1000).toLocaleString()),
+      h('details', [h('summary', 'Original order'), detail(o.details)]),
+    )
   const change = (actionName, data = {}) =>
     action({ action: actionName, id: o.parent, order: o.id, ...data })
   return card(
@@ -518,6 +542,9 @@ function owner() {
         card(
           h('details', { open: !entries.length }, [
             h('summary', 'New stall with first product'),
+            note(
+              'Leave the key blank to generate a merchant identity. A supplied test key is stored online in owner storage. Disable management request-body logging before import.',
+            ),
             form(fields, 'Create', (v) =>
               action({ ...v, action: 'create', origin }),
             ),

@@ -901,6 +901,7 @@ fn admin(v: V) -> Res {
             Ok(())
         })?)),
         "withdraw" => Ok(owner_view(withdraw_catalog(&e, &v)?)),
+        "restore-order" => restore_order(&e, &v),
         "reply-text" => Ok(owner_view(change(E, key, |row| {
             let product = field(&v, "product")?;
             if !catalog(row)?.iter().any(|p| p["id"] == product) {
@@ -1149,6 +1150,73 @@ fn previous(e: &V, customer: &V) -> Res<Option<V>> {
         return Err("Unknown order");
     }
     Ok(Some(old))
+}
+// A restored DM is evidence of a customer's order, never of settlement.
+// Keep its reference reserved and outside the live checkout state machine.
+fn restore_order(e: &V, v: &V) -> Res {
+    let raw = v["signedEvent"]
+        .as_str()
+        .filter(|s| s.len() <= 16384)
+        .ok_or("Expected signed event JSON")?;
+    let event: V = serde_json::from_str(raw).map_err(|_| "Invalid event JSON")?;
+    if event["kind"] != KIND
+        || num(&event, "created_at") == 0
+        || num(&event, "created_at") >= num(e, "created")
+        || !event["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|t| t[0] == "p" && t[1] == e["pubkey"]))
+        || !nip::verify_event(&nip::Event {
+            event_json: event.to_string(),
+        })
+        .valid
+    {
+        return Err("Expected an older signed order addressed to this merchant");
+    }
+    let peer = field(&event, "pubkey")?;
+    let plaintext = nip::nip04_decrypt(&nip::DecryptInput {
+        private_key: field(e, "privateKey")?.into(),
+        public_key: peer.into(),
+        ciphertext: event["content"].as_str().ok_or("Missing message")?.into(),
+    })
+    .plaintext;
+    let request: V = serde_json::from_str(&plaintext).map_err(|_| "Expected an encrypted order")?;
+    let reference = field(&request, "id")?;
+    let items = request["items"].as_array().ok_or("Missing order lines")?;
+    if request["type"] != 0
+        || reference.len() > 100
+        || items.is_empty()
+        || items.len() > 25
+        || items.iter().any(|item| {
+            field(item, "product_id").is_err() || bounded(item, "quantity", 1_000_000).is_err()
+        })
+    {
+        return Err("Invalid order");
+    }
+    let details = json!({"peer":peer,"reference":reference,"items":items,"shipping_id":request["shipping_id"],"address":request["address"],"contact":request["contact"]});
+    if previous(e, &details)?.is_some() {
+        return Err("Known order reference");
+    }
+    let event_id = field(&event, "id")?;
+    let archived = json!({"id":id(),"parent":e["id"],"created":event["created_at"],"status":"archived","details":details,"event":event_id});
+    tx(|t| {
+        if h::storage_get(&h::StorageGetRequest {
+            table: "inbox".into(),
+            id: event_id.into(),
+            tx_id: Some(t.into()),
+        })
+        .data_json
+        .is_some()
+        {
+            return Err("Known event");
+        }
+        put(
+            "inbox",
+            &json!({"id":event_id,"parent":e["id"],"wallet":reference,"provider":peer,"order":archived["id"]}),
+            Some(t),
+        )?;
+        put(O, &archived, Some(t))?;
+        Ok(owner_view(archived))
+    })
 }
 fn incoming(e: &V, peer: &str, v: &V) -> Res {
     if v["type"] != 0 {
@@ -1485,6 +1553,9 @@ fn accept_late(e: &V, key: &str) -> Res {
 fn receipt(v: V) -> Res {
     let key = field(&v, "id")?;
     let mut o = get(O, key, None)?;
+    if o["status"] == "archived" {
+        return Err("Receipt unavailable");
+    }
     if matches!(text(&o, "status"), "pending" | "released") {
         let s = invoice_status(&o, field(&o, "hash")?)?;
         if s.paid && !s.failed && !s.pending {
@@ -1563,10 +1634,26 @@ fn identity(e: &mut V, v: &V) -> Res<()> {
     {
         return Err("Use a public WSS relay");
     }
-    let keys = nip::generate_keypair();
     e["relay"] = json!(url.as_str());
-    e["privateKey"] = json!(keys.private_key);
-    e["pubkey"] = json!(keys.public_key);
+    let private = text(v, "importKey");
+    if private.is_empty() {
+        let keys = nip::generate_keypair();
+        e["privateKey"] = json!(keys.private_key);
+        e["pubkey"] = json!(keys.public_key);
+    } else {
+        let public = nip::get_public_key(&nip::Secret {
+            private_key: private.into(),
+        })
+        .public_key;
+        // A single subscription must be responsible for a merchant's orders.
+        if !rows(E, json!({"parent":public}), 0)?.is_empty() {
+            return Err("Merchant key already used by another stall");
+        }
+        e["privateKey"] = json!(private);
+        e["pubkey"] = json!(public);
+        e["imported"] = json!(true);
+    }
+    e["parent"] = e["pubkey"].clone();
     Ok(())
 }
 fn sign(e: &V, event: V) -> Res {
@@ -1813,6 +1900,7 @@ fn relay(v: V) -> Res {
     let event = &frame[2];
     if field(&v, "connectionId")? != field(&e, "socket")?
         || event["kind"] != KIND
+        || (e["imported"] == true && num(event, "created_at") < num(&e, "created"))
         || num(event, "created_at").abs_diff(now()) > 300
         || !event["tags"]
             .as_array()

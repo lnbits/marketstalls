@@ -188,7 +188,15 @@ async def run_tests(base):
 
         from lnbits.core.wasm_ext.api.outbound_websockets import outbound_websockets
 
-        entry = await call("POST", "/manage", data)
+        merchant = nip.Keys.generate()
+        test_key = merchant.secret_key().to_hex()
+        imported = dict(data, importKey=test_key)
+        entry = await call("POST", "/manage", imported)
+        assert entry["pubkey"] == merchant.public_key().to_hex()
+        assert test_key not in json.dumps(entry)
+        assert test_key not in json.dumps(await call("GET", "/dashboard"))
+        assert test_key not in json.dumps(await call("GET", "/view/" + entry["id"]))
+        assert (await api.post(url + "/manage", json=imported)).status_code == 400
         assert entry["active"], entry
         extra = await call(
             "POST",
@@ -890,6 +898,52 @@ async def run_tests(base):
         print(
             "Verified decimal quotes, rate failure, stale zone rollback and original invoice preservation",
             flush=True,
+        )
+        before = (await call("GET", "/dashboard"))["entries"]
+        target = nip.PublicKey.parse(entry["pubkey"])
+        history = {
+            "id": "preexisting",
+            "items": [{"product_id": "past", "quantity": 2}],
+            "type": 0,
+            "paid": True,
+        }
+
+        async def old_order(target, order):
+            payload = await signer.nip04_encrypt(target, json.dumps(order))
+            return (
+                nip.EventBuilder(nip.Kind(4), payload)
+                .tags([nip.Tag.public_key(target)])
+                .custom_created_at(nip.Timestamp.from_secs(entry["created"] - 3600))
+                .sign_with_keys(peer)
+            ).as_json()
+
+        historical = await old_order(target, history)
+        restore = dict(action="restore-order", id=entry["id"], signedEvent=historical)
+        async with httpx.AsyncClient(base_url=base, trust_env=False) as guest:
+            assert (await guest.post(url + "/manage", json=restore)).status_code in (
+                401,
+                403,
+            )
+        forged = dict(json.loads(historical), sig="11" * 64)
+        for invalid in [
+            json.dumps(forged),
+            await old_order(nip.Keys.generate().public_key(), history),
+            await old_order(target, dict(history, id="order")),
+        ]:
+            assert (
+                await api.post(url + "/manage", json=dict(restore, signedEvent=invalid))
+            ).status_code == 400
+        restored = await call("POST", "/manage", restore)
+        assert (
+            restored["status"] == "archived"
+            and restored["details"]["items"] == history["items"]
+        )
+        assert not any(k in restored for k in ("paid", "wallet", "hash", "pr"))
+        assert (await api.post(url + "/manage", json=restore)).status_code == 400
+        assert (await api.get(url + "/receipt/" + restored["id"])).is_error
+        assert (await call("GET", "/dashboard"))["entries"] == before
+        print(
+            "Verified merchant key import, redaction and read-only historical order restoration"
         )
         browser = await asyncio.create_subprocess_exec(
             "node",
