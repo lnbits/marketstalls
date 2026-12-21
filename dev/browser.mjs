@@ -58,7 +58,7 @@ async function visit(path, width, owner, exercise) {
   }
 }
 
-async function management(frame) {
+async function management(frame, width) {
   await frame.getByText('Fixture', { exact: true }).first().waitFor()
   const fixture = frame
     .getByRole('heading', { name: 'Fixture', exact: true })
@@ -85,6 +85,49 @@ async function management(frame) {
     .getByRole('button', { name: 'Pause', exact: true })
     .first()
     .waitFor()
+  await fixture.getByText('Restore relay history', { exact: true }).click()
+  await fixture.getByRole('button', { name: 'View merchant history' }).click()
+  await frame.getByText('Reported order update', { exact: true }).waitFor()
+  await frame.getByText('Restored', { exact: false }).first().waitFor()
+  await frame.getByRole('button', { name: 'Back to stalls' }).click()
+  const linked = fixture
+    .locator('details')
+    .filter({ hasText: 'Add stall for this merchant' })
+    .first()
+  await linked.locator('summary').first().click()
+  await linked.locator('input[name=title]').fill('Shared ' + width)
+  assert.deepEqual(
+    await linked
+      .locator(':invalid')
+      .evaluateAll((nodes) => nodes.map((node) => node.name)),
+    [],
+  )
+  await linked.getByRole('button', { name: 'Create linked stall' }).click()
+  await frame.locator('button:disabled').first().waitFor({ state: 'hidden' })
+  assert.equal(
+    await frame.getByRole('alert').count(),
+    0,
+    await frame
+      .getByRole('alert')
+      .allTextContents()
+      .then((messages) => messages.join(' ')),
+  )
+  await frame
+    .getByRole('heading', { name: 'Shared ' + width, exact: true })
+    .waitFor()
+  const expired = frame.getByText('Expired ' + width, { exact: true })
+  if (!(await expired.count())) {
+    await frame.getByRole('button', { name: 'Next', exact: true }).click()
+    await expired.waitFor()
+  }
+  const order = expired.locator('..')
+  await order.getByRole('button', { name: 'Check settlement' }).click()
+  await order.getByText('Last check · failed', { exact: true }).waitFor()
+  await order.getByText('Replace failed invoice', { exact: true }).click()
+  await order.getByRole('button', { name: 'Issue replacement' }).click()
+  await order.getByText('Replaced invoices · 1', { exact: true }).waitFor()
+  await order.getByRole('button', { name: 'Check settlement' }).click()
+  await order.getByText('Last check · pending', { exact: true }).waitFor()
 }
 
 async function customer(frame, width, page) {

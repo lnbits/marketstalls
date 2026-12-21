@@ -945,6 +945,311 @@ async def run_tests(base):
         print(
             "Verified merchant key import, redaction and read-only historical order restoration"
         )
+        link = await call(
+            "POST",
+            "/manage",
+            dict(data, title="Linked", stock=12, merchant=entry["id"]),
+        )
+        lid = link["id"]
+        assert link["pubkey"] == entry["pubkey"] and link["profile"] == profile
+        assert test_key not in json.dumps(link)
+        assert (
+            await api.post(url + "/manage", json=dict(imported, merchant=entry["id"]))
+        ).status_code == 400
+        assert (
+            await api.post(url + "/manage", json=dict(data, merchant=lid))
+        ).status_code == 400
+        await call("POST", "/manage", dict(action="profile", id=lid, name="Shared"))
+        assert (await call("GET", path))["profile"]["name"] == "Shared"
+        assert not (await call("GET", view_url)).get("profile")
+        await owner("profile", **profile)
+        assert (await call("GET", "/view/" + lid))["profile"] == profile
+        print("Verified linked profiles and independent merchant isolation", flush=True)
+
+        async def stored(order_id):
+            for offset in range(0, 100, 10):
+                board = await call("GET", f"/dashboard?offset={offset}")
+                for row in board["orders"]:
+                    if row["id"] == order_id:
+                        return row
+            raise AssertionError("Order missing")
+
+        async def wait_state(state):
+            async with asyncio.timeout(15):
+
+                async def current():
+                    entries = (await call("GET", "/dashboard"))["entries"]
+                    found = next(e for e in entries if e["id"] == entry["id"])
+                    return found.get("restoreState")
+
+                while await current() != state:
+                    await asyncio.sleep(0.1)
+
+        async def enqueue(*args):
+            await relay.inbox.put(json.dumps(args))
+
+        def merchant_event(kind, content, created, address=None):
+            builder = nip.EventBuilder(nip.Kind(kind), json.dumps(content))
+            if address is not None:
+                builder = builder.tags([nip.Tag.parse(["d", address])])
+            return json.loads(
+                builder.custom_created_at(nip.Timestamp.from_secs(created))
+                .sign_with_keys(merchant)
+                .as_json()
+            )
+
+        with patch(
+            "lnbits.core.wasm_ext.api.outbound_websockets.safe_websocket", simulated
+        ):
+            try:
+                relay = Relay()
+                await owner("restore-history")
+                assert len(relay.sent) == 1
+                op, sub, query = relay.sent[-1]
+                assert op == "REQ" and query["authors"] == [entry["pubkey"]]
+                assert query["kinds"] == [0, 4, 30017, 30018]
+                stamp = entry["created"] - 3600
+                latest = merchant_event(0, {"name": "Restored"}, stamp)
+                outdated = merchant_event(0, {"name": "Outdated"}, stamp - 1)
+                await enqueue("EVENT", sub, latest)
+                await enqueue("EVENT", sub, outdated)
+                await enqueue("EVENT", sub, latest)
+                await enqueue("EVENT", sub, dict(latest, content='{"name":"Forged"}'))
+                await enqueue(
+                    "EVENT", sub, merchant_event(0, {"name": "Future"}, stamp + 7200)
+                )
+                await enqueue(
+                    "EVENT", sub, merchant_event(30017, {"id": "old"}, stamp, "old")
+                )
+                await enqueue(
+                    "EVENT", sub, merchant_event(30018, {"id": "x"}, stamp, "wrong")
+                )
+                await enqueue("CLOSED", sub, "fixture interrupted")
+                await wait_state("retry scheduled")
+                archived = (await owner("history"))["events"]
+                assert {r["kind"] for r in archived} == {0, 30017}
+                record = next(r for r in archived if r["kind"] == 0)
+                assert record["content"] == {"name": "Restored"}
+                assert (await call("GET", path))["profile"] == profile
+
+                jobs = await get_scheduled_jobs_paginated(
+                    "extension:" + EXT, user["id"]
+                )
+                assert len(jobs.data) == 1
+                await outbound_websockets.stop(EXT)
+                relay = Relay()
+                await dispatch_wasm_schedule(jobs.data[0])
+                op, resumed, query2 = relay.sent[-1]
+                assert op == "REQ" and resumed != sub and query == query2
+                await enqueue(
+                    "EVENT", sub, merchant_event(0, {"name": "Stale socket"}, stamp + 5)
+                )
+                await enqueue("EVENT", resumed, latest)
+                await enqueue(
+                    "EVENT",
+                    resumed,
+                    merchant_event(30018, {"id": "x", "stall_id": "old"}, stamp, "x"),
+                )
+                reply_body = await nip.NostrSigner.keys(merchant).nip04_encrypt(
+                    peer.public_key(),
+                    json.dumps({"id": "bulk", "type": 2, "paid": True}),
+                )
+                report = (
+                    nip.EventBuilder(nip.Kind(4), reply_body)
+                    .tags([nip.Tag.public_key(peer.public_key())])
+                    .custom_created_at(nip.Timestamp.from_secs(stamp))
+                    .sign_with_keys(merchant)
+                )
+                await enqueue("EVENT", resumed, json.loads(report.as_json()))
+                await enqueue("EOSE", resumed)
+                await wait_state("reading orders")
+                op, orders_sub, query = relay.sent[-1]
+                assert op == "REQ" and query["#p"] == [entry["pubkey"]]
+                first = json.loads(await old_order(target, dict(history, id="bulk")))
+                conflict = json.loads(
+                    await old_order(
+                        target,
+                        dict(
+                            history,
+                            id="bulk",
+                            items=[{"product_id": "conflict", "quantity": 2}],
+                        ),
+                    )
+                )
+                for event in (first, first, conflict, forged, json.loads(historical)):
+                    await enqueue("EVENT", orders_sub, event)
+                await enqueue("EOSE", orders_sub)
+                await wait_state("relay finished")
+                archive = (await owner("history"))["events"]
+                assert len(archive) == 4
+                assert {r["kind"] for r in archive} == {0, 4, 30017, 30018}
+                assert next(r for r in archive if r["kind"] == 4)["content"][
+                    "reportedPaid"
+                ]
+                assert not (
+                    await call("POST", "/manage", dict(action="history", id=fid))
+                )["events"]
+                select = dict(
+                    action="adopt-profile", record=record["id"], event=latest["id"]
+                )
+                assert (
+                    await api.post(url + "/manage", json=dict(select, id=fid))
+                ).status_code == 400
+                await call("POST", "/manage", dict(select, id=lid))
+                assert (await call("GET", path))["profile"] == {"name": "Restored"}
+                await owner("profile", **profile)
+                all_orders = (await call("GET", "/dashboard"))["orders"]
+                bulk = [r for r in all_orders if r["details"]["reference"] == "bulk"]
+                assert len(bulk) == 1 and bulk[0]["status"] == "archived"
+                assert bulk[0]["details"]["items"] == history["items"]
+                assert (await call("GET", path))["products"] == held
+                assert not any(f[0] == "EVENT" for f in relay.sent)
+                await owner("disconnect")
+                await outbound_websockets.stop(EXT)
+                print(
+                    "Verified signed bulk history, isolation, conflict rejection and interrupted relay sync",
+                    flush=True,
+                )
+
+                relay = Relay()
+                await call("POST", "/manage", dict(action="connect", id=lid))
+                for frame in relay.sent[1:]:
+                    assert frame[1]["pubkey"] == entry["pubkey"]
+                    assert nip.Event.from_json(json.dumps(frame[1])).verify()
+
+                # A replay with a different cart at a linked stall must not create another order.
+                async def linked_order(reference):
+                    payload = await signer.nip04_encrypt(
+                        target,
+                        json.dumps(
+                            {
+                                "id": reference,
+                                "type": 0,
+                                "items": [{"product_id": lid, "quantity": 1}],
+                            }
+                        ),
+                    )
+                    message = (
+                        nip.EventBuilder(nip.Kind(4), payload)
+                        .tags([nip.Tag.public_key(target)])
+                        .sign_with_keys(peer)
+                    )
+                    await enqueue("EVENT", lid, json.loads(message.as_json()))
+
+                await linked_order("order")
+                await linked_order("linked-order")
+                async with asyncio.timeout(15):
+                    while relay.sent[-1][1]["kind"] != 4:
+                        await asyncio.sleep(0.1)
+                reply = json.loads(
+                    await signer.nip04_decrypt(target, relay.sent[-1][1]["content"])
+                )
+                assert reply["id"] == "linked-order"
+                assert (await call("GET", "/view/" + lid))["products"][0][
+                    "quantity"
+                ] == 11
+                await call(
+                    "POST",
+                    "/manage",
+                    dict(
+                        action="withdraw",
+                        id=lid,
+                        confirm="REMOVE",
+                        pubkey=link["pubkey"],
+                    ),
+                )
+                assert not any(t[0] == "e" for t in relay.sent[-1][1]["tags"])
+                assert (await call("GET", path))["profile"] == profile
+                await call("POST", "/manage", dict(action="connect", id=lid))
+                await call("POST", "/manage", dict(action="disconnect", id=lid))
+            finally:
+                await outbound_websockets.stop(EXT)
+
+        async def new_checkout(title):
+            payload = dict(name=title, request=secrets.token_hex(18))
+            sale = await call("POST", "/submit/" + lid, payload)
+            row = await stored(sale["id"])
+            replace = dict(
+                action="replace", id=lid, order=sale["id"], expectedHash=row["hash"]
+            )
+            return sale, payload, replace
+
+        old, basket, replacement = await new_checkout("Late buyer")
+        assert (await api.post(url + "/manage", json=replacement)).status_code == 400
+        assert (
+            await api.post(url + "/manage", json=dict(replacement, id=fid))
+        ).status_code == 400
+        initial_stock = (await call("GET", "/view/" + lid))["products"]
+
+        async def fail_original(*args, **kwargs):
+            payment = await get_standalone_payment(*args, **kwargs)
+            if payment and payment.payment_hash == replacement["expectedHash"]:
+                return payment.model_copy(update={"status": "failed"})
+            return payment
+
+        with patch("lnbits.core.crud.payments.get_standalone_payment", fail_original):
+            issued = await asyncio.gather(
+                *[api.post(url + "/manage", json=replacement) for _ in range(2)]
+            )
+            assert sorted(r.status_code for r in issued) == [200, 400]
+            newer = next(r.json() for r in issued if r.status_code == 200)
+        assert newer["id"] == old["id"] and newer["amount"] == old["amount"]
+        assert newer["pr"] != old["pr"]
+        assert await call("POST", "/submit/" + lid, basket) == newer
+        assert (await call("GET", "/receipt/" + old["id"]))["pr"] == newer["pr"]
+        await pay(old["pr"])
+        assert (await call("GET", "/receipt/" + old["id"]))["status"] == "paid"
+        ship = dict(action="ship", order=old["id"], id=lid)
+        assert (await call("POST", "/manage", ship))["status"] == "shipped"
+        await pay(newer["pr"])
+        receipt = await call("GET", "/receipt/" + old["id"])
+        assert (
+            receipt["status"] == "shipped"
+            and receipt["overpaid"]
+            and "pr" not in receipt
+        )
+        assert len((await stored(old["id"]))["paidHashes"]) == 2
+        assert (await api.post(url + "/manage", json=ship)).status_code == 400
+        assert (await call("GET", "/view/" + lid))["products"] == initial_stock
+        print(
+            "Verified concurrent replacement, late settlement and single fulfillment",
+            flush=True,
+        )
+
+        from datetime import UTC, datetime, timedelta
+        from lnbits.core.crud.payments import update_payment
+
+        async def expire(title):
+            old, _, replace = await new_checkout(title)
+            payment = await get_standalone_payment(
+                replace["expectedHash"], incoming=True
+            )
+            payment.expiry = datetime.now(UTC) - timedelta(seconds=30)
+            await update_payment(payment)
+            check = dict(action="reconcile", id=lid, order=old["id"])
+            assert (await call("POST", "/manage", check))["status"] == "failed"
+            return old, replace, check
+
+        expired, replace, check = await expire("Interrupted replacement")
+        with patch("lnbits.core.services.payments.create_payment_request", interrupted):
+            assert (await api.post(url + "/manage", json=replace)).is_error
+        assert (await api.post(url + "/manage", json=replace)).status_code == 400
+        assert (
+            await api.post(
+                url + "/manage", json=dict(check, hash=replace["expectedHash"])
+            )
+        ).status_code == 400
+        assert (await stored(expired["id"]))["status"] == "issuing"
+        await pay(lost[-1].bolt11)
+        async with asyncio.timeout(15):
+            while (await stored(expired["id"]))["status"] != "paid":
+                await asyncio.sleep(0.1)
+        for width in (1440, 390):
+            await expire(f"Expired {width}")
+        print(
+            "Verified actual LNbits expiry and interrupted replacement recovery",
+            flush=True,
+        )
         browser = await asyncio.create_subprocess_exec(
             "node",
             "dev/browser.mjs",
@@ -972,6 +1277,9 @@ async def test_server(data):
             LNBITS_BASEURL=base,
             LNBITS_BACKEND_WALLET_CLASS="FakeWallet",
             LNBITS_ADMIN_UI="true",
+            # Drive the real schedule dispatcher explicitly at each relay
+            # transition. A wall clock tick could otherwise race assertions.
+            LNBITS_SCHEDULER_ENABLED="false",
             LNBITS_ALLOW_NEW_ACCOUNTS="true",
             LNBITS_DATA_FOLDER=data,
             LNBITS_DATABASE_URL="",
