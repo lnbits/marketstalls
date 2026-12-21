@@ -8,6 +8,12 @@ Create a stall with a Lightning wallet and an initial product. Add product descr
 
 Choose **Connect and publish** to send the signed stall and product catalog to the configured public WSS relay. A user schedule restores the named connection and requests a new subscription after a relay closes one. **Disconnect** removes the schedule. The dashboard distinguishes outstanding messages from positive and negative relay acknowledgments. A positive acknowledgment confirms relay acceptance only. Changes to products, stock and shipping mark the catalog stale. Review the changes and publish again.
 
+## Merchant and customers
+
+Save the public merchant profile before publication to include a signed kind-0 event. To close the storefront, type `REMOVE` under **Withdraw catalog**. This sends a signed kind-5 removal request for the profile, stall and products. A relay may retain copies. Existing orders, receipts, conversations and local keys stay available. Republishing opens checkout again.
+
+**Customer inbox** groups verified messages by stall and customer public key. Owners can label customers, view unread counts and reply over NIP-04. The server stores readable messages in owner-scoped tables. Use only disposable test data. Review rejected or uncertain messages before manually resending. Configure a private **Automatic Nostr reply** per product to queue one message when a matching Nostr order is paid. The order snapshots these replies at checkout. The schedule sends up to two queued messages each minute alongside payment updates.
+
 ## Checkout and recovery
 
 The storefront stores a private checkout reference through LNbits' browser bridge. Reloading recovers the original invoice or receipt without storing the customer's address in that browser record. Keep the receipt link private. If browser storage is unavailable, save the link manually. A checkout reference is bound to the stall, customer details, cart and shipping choice. Reusing the reference with different details is rejected. Encrypted NIP-15 orders are also bound to the sender's public key and order reference.
@@ -18,9 +24,9 @@ Use **Check settlement** for an owner-initiated wallet refresh. **Release failed
 
 ## Test coverage and limits
 
-A simulated relay and SDK client check catalog publication, encrypted multi-item orders, replay, rejection, acknowledgments, scheduled reconnection and encrypted payment and shipping updates. FakeWallet tests exercise concurrent checkout, stale edits, lost invoice responses, wrong-source rejection, owner and event recovery, failure, late settlement and shipment. Chromium checks the owner page, cart, shipping totals, receipt reload and direct receipt link at 1440 and 390 pixels.
+A simulated relay and SDK client check signed catalogs, profiles and removal requests, encrypted multi-item orders, replay, rejection, acknowledgments, scheduled reconnection, private conversations, product replies and encrypted payment and shipping updates. FakeWallet tests exercise concurrent checkout, stale edits, lost invoice responses, wrong-source rejection, owner and event recovery, failure, late settlement and shipment. Chromium checks the owner page, customer conversation, cart, shipping totals, receipt reload and direct receipt link at 1440 and 390 pixels.
 
-Each stall has one generated identity in private extension storage and one configured relay. Use disposable keys only. Catalogs support 25 products, 12 shipping zones and whole-unit prices. Remaining Python workflows include merchant key import, shared merchant profiles across stalls, merchant deletion on relays, a customer chat inbox, historical order import, invoice replacement and automatic replies for individual products. Zone changes currently require removing and recreating the zone. The extension requires admin approval for outbound WebSockets. Live relays, independent marketplace clients and external currency rates remain unverified.
+Each stall has one generated identity in private extension storage and one configured relay. Use disposable keys only. Catalogs support 25 products, 12 shipping zones and whole-unit prices. Remaining Python workflows include merchant key import, shared merchant profiles across stalls, remote customer profile refresh, historical order import and invoice replacement. Zone changes currently require removing and recreating the zone. The extension requires admin approval for outbound WebSockets. Live relays, independent marketplace clients and external currency rates remain unverified.
 
 ## Build and verification
 

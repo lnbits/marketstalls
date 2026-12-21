@@ -224,6 +224,16 @@ async def run_tests(base):
                 extra=5,
             ),
         )
+        await call(
+            "POST",
+            "/manage",
+            dict(
+                action="reply-text",
+                id=entry["id"],
+                product=product,
+                text="Thanks for buying coffee",
+            ),
+        )
         items = [
             {"product_id": entry["id"], "quantity": 1},
             {"product_id": product, "quantity": 2},
@@ -238,6 +248,7 @@ async def run_tests(base):
                 target = nip.PublicKey.parse(entry["pubkey"])
                 assert [f[1]["kind"] for f in relay.sent[1:]] == [30017, 30018, 30018]
 
+                assert "Thanks for buying coffee" not in json.dumps(relay.sent)
                 catalog_item = json.loads(relay.sent[-1][1]["content"])
                 assert catalog_item["shipping"] == [
                     {"id": zone, "cost": 2},
@@ -352,7 +363,14 @@ async def run_tests(base):
                         await asyncio.sleep(0.1)
                 await dispatch_wasm_schedule(jobs.data[0])
                 paid_message = json.loads(
+                    await signer.nip04_decrypt(target, relay.sent[-2][1]["content"])
+                )
+                assert (
                     await signer.nip04_decrypt(target, relay.sent[-1][1]["content"])
+                    == "Thanks for buying coffee"
+                )
+                await relay.inbox.put(
+                    json.dumps(["OK", relay.sent[-2][1]["id"], True, ""])
                 )
                 assert paid_message["id"] == "order" and paid_message["paid"]
                 assert not paid_message["shipped"]
@@ -382,6 +400,143 @@ async def run_tests(base):
                 )
                 print(
                     "Verified scheduled paid notification and shipping reply",
+                    flush=True,
+                )
+
+                async def owner(action, **kwargs):
+                    return await call(
+                        "POST", "/manage", dict(action=action, id=entry["id"], **kwargs)
+                    )
+
+                customer_key = peer.public_key().to_hex()
+                plaintext = await signer.nip04_encrypt(
+                    target, "Is collection available?"
+                )
+                chat_event = (
+                    nip.EventBuilder(nip.Kind(4), plaintext)
+                    .tags([nip.Tag.public_key(target)])
+                    .sign_with_keys(peer)
+                )
+                chat_frame = json.dumps(
+                    ["EVENT", entry["id"], json.loads(chat_event.as_json())]
+                )
+                await relay.inbox.put(chat_frame)
+                await relay.inbox.put(chat_frame)
+                async with asyncio.timeout(10):
+                    while (await owner("customers"))["customers"][0]["unread"] != 3:
+                        await asyncio.sleep(0.1)
+                await owner("customer", peer=customer_key, label="Buyer")
+                history = await owner("thread", peer=customer_key)
+                assert (
+                    history["customer"]["unread"] == 0
+                    and history["customer"]["label"] == "Buyer"
+                )
+                assert (
+                    sum(
+                        m["message"] == "Is collection available?"
+                        for m in history["messages"]
+                    )
+                    == 1
+                )
+                assert (
+                    sum(
+                        m["message"] == "Thanks for buying coffee"
+                        for m in history["messages"]
+                    )
+                    == 1
+                )
+                assert (await owner("customers"))["customers"][0]["unread"] == 0
+                manual = await owner(
+                    "send", peer=customer_key, message="Yes, from noon"
+                )
+                assert (
+                    await signer.nip04_decrypt(target, relay.sent[-1][1]["content"])
+                    == "Yes, from noon"
+                )
+                assert manual["delivery"] == "awaiting relay"
+                await relay.inbox.put(
+                    json.dumps(["OK", relay.sent[-1][1]["id"], False, "blocked"])
+                )
+                async with asyncio.timeout(10):
+                    while (await owner("thread", peer=customer_key))["messages"][0][
+                        "delivery"
+                    ] != "rejected":
+                        await asyncio.sleep(0.1)
+                retry = await owner("resend", messageId=manual["id"])
+                assert retry["delivery"] == "awaiting relay"
+                await relay.inbox.put(
+                    json.dumps(["OK", relay.sent[-1][1]["id"], True, ""])
+                )
+                async with asyncio.timeout(10):
+                    while (await owner("thread", peer=customer_key))["messages"][0][
+                        "delivery"
+                    ] != "accepted":
+                        await asyncio.sleep(0.1)
+                assert (
+                    await api.post(
+                        url + "/manage",
+                        json=dict(
+                            action="resend", id=entry["id"], messageId=manual["id"]
+                        ),
+                    )
+                ).status_code == 400
+                profile = dict(
+                    name="Fixture merchant",
+                    website="https://merchant.example",
+                    about="Pickup available",
+                )
+                await owner("profile", **profile)
+                await owner("connect")
+                profile_event = relay.sent[-1][1]
+                assert (
+                    profile_event["kind"] == 0
+                    and json.loads(profile_event["content"]) == profile
+                )
+                assert nip.Event.from_json(json.dumps(profile_event)).verify()
+                assert (
+                    await api.post(
+                        url + "/manage",
+                        json=dict(
+                            action="withdraw",
+                            id=entry["id"],
+                            pubkey=entry["pubkey"],
+                            confirm="wrong",
+                        ),
+                    )
+                ).status_code == 400
+                await owner("withdraw", confirm="REMOVE", pubkey=entry["pubkey"])
+                deletion = relay.sent[-1][1]
+                assert (
+                    deletion["kind"] == 5
+                    and ["e", profile_event["id"]] in deletion["tags"]
+                )
+                assert nip.Event.from_json(json.dumps(deletion)).verify()
+                assert len([tag for tag in deletion["tags"] if tag[0] == "a"]) == 3
+                assert (await api.get(url + "/view/" + entry["id"])).status_code == 400
+                assert (
+                    await api.post(
+                        url + "/submit/" + entry["id"],
+                        json=dict(
+                            name="buyer",
+                            items=items,
+                            address="test",
+                            shipping_id=zone,
+                            request=secrets.token_hex(18),
+                        ),
+                    )
+                ).status_code == 400
+                assert (await call("GET", "/receipt/" + orders[0]["id"]))[
+                    "status"
+                ] == "shipped"
+                await relay.inbox.put(json.dumps(["OK", deletion["id"], True, ""]))
+                await expect_field("entries", "catalogState", "removal accepted")
+                await owner("connect")
+                public = await call("GET", "/view/" + entry["id"])
+                assert public["profile"] == profile
+                assert "Thanks for buying coffee" not in json.dumps(public)
+                assert "Is collection available?" not in json.dumps(public)
+                print(
+                    "Verified private customer inbox, acknowledgments, product replies and signed profile removal",
                     flush=True,
                 )
                 await call("POST", "/manage", dict(action="disconnect", id=entry["id"]))

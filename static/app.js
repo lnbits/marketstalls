@@ -59,6 +59,13 @@ const labels = {
   address: 'Shipping address',
   tracking: 'Tracking or fulfillment message',
   hash: 'Incoming payment hash',
+  peer: 'Customer public key (hex)',
+  label: 'Private customer label',
+  text: 'Message sent after payment',
+  display_name: 'Display name',
+  nip05: 'NIP-05 address',
+  lud16: 'Lightning address',
+  confirm: 'Type REMOVE to confirm',
 }
 function form(spec, submit, handler, initial = {}) {
   const inputs = spec
@@ -86,6 +93,15 @@ function form(spec, submit, handler, initial = {}) {
         required:
           kind !== 'checkbox' &&
           ![
+            'label',
+            'text',
+            'display_name',
+            'about',
+            'picture',
+            'banner',
+            'website',
+            'nip05',
+            'lud16',
             'image',
             'categories',
             'countries',
@@ -176,6 +192,84 @@ async function action(data) {
   await reload()
 }
 
+const mailbox = ref(null)
+async function openMailbox(stall, peer = '', offset = 0) {
+  const page = await call('/manage', 'POST', {
+    action: peer ? 'thread' : 'customers',
+    id: stall.id,
+    peer,
+    offset,
+  })
+  mailbox.value = { stall, peer, offset, ...page }
+}
+function messages() {
+  const { stall, peer, customer, customers, messages, offset } = mailbox.value
+  const post = async (action, values) => {
+    await call('/manage', 'POST', { action, id: stall.id, peer, ...values })
+    await openMailbox(stall, peer)
+  }
+  return card(
+    h('h2', 'Customer inbox · ' + stall.title),
+    button('Back to stalls', async () => {
+      mailbox.value = null
+      await reload()
+    }),
+    peer && button('Customers', () => openMailbox(stall)),
+    button('Refresh messages', () => openMailbox(stall, peer, offset)),
+    offset > 0 &&
+      button('Previous', () => openMailbox(stall, peer, offset - 10)),
+    (customers || messages).length === 10 &&
+      button('Next', () => openMailbox(stall, peer, offset + 10)),
+    customers && [
+      h('details', [
+        h('summary', 'Add or label a customer'),
+        form('peer label', 'Save customer', (v) => post('customer', v)),
+      ]),
+      !customers.length && note('No customers yet.'),
+      ...customers.map((c) =>
+        h('article', { key: c.id }, [
+          c.label && h('strong', c.label),
+          note(c.peer),
+          button('Open conversation · ' + c.unread + ' unread', () =>
+            openMailbox(stall, c.peer),
+          ),
+        ]),
+      ),
+    ],
+    customer && [
+      h('h3', customer.label || 'Conversation'),
+      note(peer),
+      note(
+        'NIP-04 messages are encrypted in transit. The server stores readable copies. Use test data.',
+      ),
+      h('div', { key: customer.sequence }, [
+        form('message', 'Send encrypted message', (v) => post('send', v)),
+      ]),
+      ...messages.map((m) =>
+        h('article', { key: m.id }, [
+          h('strong', m.incoming ? 'Customer' : 'Merchant'),
+          note(
+            new Date(m.created * 1000).toLocaleString() + ' · ' + m.delivery,
+          ),
+          m.order && note('Order ' + m.order),
+          note(m.message),
+          !m.incoming &&
+            ['rejected', 'uncertain', 'awaiting relay'].includes(m.delivery) &&
+            h('details', [
+              h('summary', 'Review delivery'),
+              note(
+                'The customer may already have this message. Confirm before resending.',
+              ),
+              button('Resend message', () =>
+                post('resend', { messageId: m.id }),
+              ),
+            ]),
+        ]),
+      ),
+    ],
+  )
+}
+
 function entry(e) {
   const change = (name, data = {}) =>
     action({ action: name, id: e.id, ...data })
@@ -195,12 +289,38 @@ function entry(e) {
       note('Review the catalog and publish the latest changes.'),
     button(e.active ? 'Pause' : 'Resume', () => change('toggle')),
     e.active && [
-      button('Connect and publish', () => change('connect')),
+      e.withdrawn &&
+        note('Storefront withdrawn. Republishing reopens checkout.'),
+      button(e.withdrawn ? 'Republish and reopen' : 'Connect and publish', () =>
+        change('connect'),
+      ),
+      button('Customer inbox', () => openMailbox(e)),
       button('Disconnect', () => change('disconnect')),
       h('details', [
         h('summary', 'Share catalog'),
         note(url(e.id)),
         qr(url(e.id)),
+      ]),
+      h('details', [
+        h('summary', 'Public merchant profile'),
+        note(
+          'These fields will be public on the storefront and in the next signed catalog publication.',
+        ),
+        form(
+          'name display_name about picture:url banner:url website:url nip05 lud16',
+          'Save profile',
+          (data) => change('profile', data),
+          e.profile || {},
+        ),
+      ]),
+      h('details', [
+        h('summary', 'Withdraw catalog'),
+        note(
+          'Close the storefront and request relay removal of the merchant profile, stall and products. Other copies may remain. Orders and local keys are retained.',
+        ),
+        form('confirm', 'Request removal', (data) =>
+          change('withdraw', { ...data, pubkey: e.pubkey }),
+        ),
       ]),
       h('details', [
         h('summary', 'Edit stall'),
@@ -234,6 +354,18 @@ function entry(e) {
               categories: p.categories.join(', '),
             },
           ),
+          h('details', [
+            h('summary', 'Automatic Nostr reply'),
+            note(
+              'Send once per paid order containing this product. Leave blank to disable.',
+            ),
+            form(
+              'text',
+              'Save reply',
+              (data) => change('reply-text', { ...data, product: p.id }),
+              { text: e.replies?.[p.id] || '' },
+            ),
+          ]),
           ...(e.shipping || []).map((z) =>
             h('details', [
               h('summary', 'Shipping · ' + z.name),
@@ -338,6 +470,7 @@ function record(o) {
   )
 }
 function owner() {
+  if (mailbox.value) return messages()
   const { entries, orders } = page.value
   return [
     button('Refresh', reload),
@@ -490,6 +623,11 @@ function customerPage() {
     card(
       h('h2', p.title),
       note(p.description),
+      p.profile && [
+        h('strong', p.profile.display_name || p.profile.name),
+        note(p.profile.about),
+        note(p.profile.website),
+      ],
       ...(p.products || []).map((x) =>
         h('article', { key: x.id }, [
           h('strong', x.name),

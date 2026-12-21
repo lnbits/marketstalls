@@ -60,6 +60,14 @@ async function visit(path, width, owner, exercise) {
 
 async function management(frame) {
   await frame.getByText('Fixture', { exact: true }).first().waitFor()
+  await frame.getByRole('button', { name: 'Customer inbox' }).click()
+  await frame
+    .getByRole('button', { name: /Open conversation/ })
+    .first()
+    .click()
+  await frame.getByText('Is collection available?', { exact: true }).waitFor()
+  await frame.getByText('Thanks for buying coffee', { exact: true }).waitFor()
+  await frame.getByRole('button', { name: 'Back to stalls' }).click()
   await frame
     .getByRole('button', { name: 'Pause', exact: true })
     .first()
@@ -75,6 +83,7 @@ async function management(frame) {
 }
 
 async function customer(frame, width, page) {
+  await frame.getByText('Fixture merchant', { exact: true }).waitFor()
   await frame.getByLabel('Quantity for Fixture').fill('1')
   await frame.getByLabel('Quantity for Coffee').fill('1')
   await frame.getByText('Subtotal · 32 SAT').waitFor()

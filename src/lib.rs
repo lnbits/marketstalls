@@ -92,7 +92,7 @@ fn rows(table: &str, filter: V, offset: u32) -> Res<Vec<V>> {
         search: String::new(),
         search_fields: vec![],
         sort_by: "id".into(),
-        descending: false,
+        descending: table == M && filter["wallet"].is_string(),
         limit: 10,
         offset,
         tx_id: None,
@@ -113,6 +113,7 @@ fn owner_view(mut v: V) -> V {
         "wrapped",
         "socket",
         "catalogEvents",
+        "autoReplies",
         "schedule",
         "access",
         "clientSecret",
@@ -200,7 +201,14 @@ fn active(key: &str) -> Res {
 }
 fn public(e: &V) -> V {
     let mut out = json!({});
-    for k in ["title", "description", "currency", "pubkey", "shipping"] {
+    for k in [
+        "title",
+        "description",
+        "currency",
+        "pubkey",
+        "shipping",
+        "profile",
+    ] {
         if !e[k].is_null() {
             out[k] = e[k].clone()
         }
@@ -370,8 +378,15 @@ fn publish(e: &V) -> Res {
         );
         messages.push((30018, item))
     }
+    if e["profile"].is_object() {
+        messages.push((0, e["profile"].clone()));
+    }
     for (kind, content) in messages {
-        let mut tags = vec![json!(["d", content["id"]])];
+        let mut tags = if kind == 0 {
+            vec![]
+        } else {
+            vec![json!(["d", content["id"]])]
+        };
         if let Some(categories) = content["categories"].as_array() {
             for c in categories {
                 tags.push(json!(["t", c]))
@@ -384,9 +399,16 @@ fn publish(e: &V) -> Res {
         };
         let event = sign(e, unsigned)?;
         pending.push(field(&event, "id")?.to_owned());
+        if kind == 0 {
+            change(E, key, |row| {
+                row["profileEvent"] = event["id"].clone();
+                Ok(())
+            })?;
+        }
         send(e, json!(["EVENT", event]))?;
     }
     change(E, key, |row| {
+        row["withdrawn"] = json!(false);
         row["catalogEvents"] = json!(pending);
         row["catalogState"] = json!("awaiting relay");
         Ok(())
@@ -433,6 +455,236 @@ fn notify(e: &V, o: &V) -> Res<()> {
     })?;
     Ok(())
 }
+const C: &str = "customers";
+const M: &str = "messages";
+
+fn customer_key(stall: &str, peer: &str) -> Res<String> {
+    if peer.len() != 64
+        || !peer.bytes().all(|b| b.is_ascii_hexdigit())
+        || peer.bytes().all(|b| b == b'0')
+    {
+        return Err("Use a customer hex public key");
+    }
+    Ok(format!("{stall}_{}", peer.to_lowercase()))
+}
+
+fn customer(t: &str, stall: &str, peer: &str) -> Res {
+    let key = customer_key(stall, peer)?;
+    let r = h::storage_get(&h::StorageGetRequest {
+        table: C.into(),
+        id: key.clone(),
+        tx_id: Some(t.into()),
+    });
+    if let Some(data) = r.data_json {
+        return decode(&serde_json::from_str(&data).map_err(|_| "Invalid customer")?);
+    }
+    Ok(json!({"id":key,"parent":stall,"peer":peer,"unread":0,"sequence":0}))
+}
+
+fn write_message(t: &str, c: &mut V, body: &str, state: &str, order: &str) -> Res {
+    let n = num(c, "sequence") + 1;
+    c["sequence"] = json!(n);
+    let incoming = state == "received";
+    if incoming {
+        c["unread"] = json!(num(c, "unread") + 1);
+    }
+    let message = json!({
+        "id":format!("{n:016}_{}",field(c,"id")?),
+        "parent":c["parent"],"wallet":c["peer"],"order":order,
+        "message":body,"incoming":incoming,"created":now(),"delivery":state,
+        "provider":if state=="queued" {"queue"} else {""}
+    });
+    put(M, &message, Some(t))?;
+    Ok(message)
+}
+
+fn queue_auto(t: &str, o: &V) -> Res<()> {
+    let Some(messages) = o["autoReplies"].as_array().filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let mut c = customer(t, field(o, "parent")?, field(&o["details"], "peer")?)?;
+    for message in messages {
+        write_message(
+            t,
+            &mut c,
+            message.as_str().ok_or("Invalid reply")?,
+            "queued",
+            field(o, "id")?,
+        )?;
+    }
+    put(C, &c, Some(t))
+}
+
+fn send_message(e: &V, m: &V) -> Res {
+    if m["parent"] != e["id"]
+        || m["incoming"] != false
+        || !matches!(
+            text(m, "delivery"),
+            "queued" | "rejected" | "uncertain" | "awaiting relay"
+        )
+    {
+        return Err("Message unavailable");
+    }
+    let key = field(m, "id")?;
+    let peer = field(m, "wallet")?;
+    field(e, "socket").map_err(|_| "Connect the relay first")?;
+    // Claim a single message before touching the network. A lost send
+    // response must be reviewed by the owner before another attempt.
+    change(M, key, |row| {
+        row["provider"] = V::Null;
+        row["delivery"] = json!("uncertain");
+        Ok(())
+    })?;
+    let event = send_text(e, peer, field(m, "message")?)?;
+    change(M, key, |row| {
+        row["provider"] = json!(event);
+        row["delivery"] = json!("awaiting relay");
+        Ok(())
+    })
+}
+
+fn chat(e: &V, v: &V) -> Res {
+    let stall = field(e, "id")?;
+    let offset = num(v, "offset").min(1_000_000) as u32;
+    if v["action"] == "customers" {
+        return Ok(json!({"customers":rows(C,json!({"parent":stall}),offset)?}));
+    }
+    if v["action"] == "resend" {
+        let message = get(M, field(v, "messageId")?, None)?;
+        return send_message(e, &message);
+    }
+    let peer = field(v, "peer")?.to_lowercase();
+    let key = customer_key(stall, &peer)?;
+    if e["pubkey"] == peer {
+        return Err("Use the customer's public key");
+    }
+    match text(v, "action") {
+        "customer" => tx(|t| {
+            let mut c = customer(t, stall, &peer)?;
+            if text(v, "label").len() > 100 {
+                return Err("Customer label too long");
+            }
+            c["label"] = json!(text(v, "label"));
+            put(C, &c, Some(t))?;
+            Ok(c)
+        }),
+        "thread" => {
+            let messages = rows(M, json!({"parent":stall,"wallet":peer}), offset)?;
+            let c = change(C, &key, |row| {
+                if offset == 0 {
+                    row["unread"] = json!(0);
+                }
+                Ok(())
+            })?;
+            Ok(json!({"customer":c,"messages":messages}))
+        }
+        "send" => {
+            let body = field(v, "message")?;
+            field(e, "socket").map_err(|_| "Connect the relay first")?;
+            let m = tx(|t| {
+                let mut c = customer(t, stall, &peer)?;
+                let m = write_message(t, &mut c, body, "uncertain", "")?;
+                put(C, &c, Some(t))?;
+                Ok(m)
+            })?;
+            send_message(e, &m)
+        }
+        _ => Err("Unknown customer operation"),
+    }
+}
+
+fn merchant_profile(v: &V) -> Res {
+    let mut profile = json!({});
+    field(v, "name")?;
+    for key in [
+        "name",
+        "display_name",
+        "about",
+        "picture",
+        "banner",
+        "website",
+        "nip05",
+        "lud16",
+    ] {
+        let value = text(v, key);
+        if value.is_empty() {
+            continue;
+        }
+        if value.len()
+            > match key {
+                "about" => 1000,
+                "picture" | "banner" | "website" => 512,
+                _ => 120,
+            }
+        {
+            return Err("Profile field too long");
+        }
+        if matches!(key, "picture" | "banner" | "website")
+            && !url::Url::parse(value).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+        {
+            return Err("Use HTTPS profile URLs without credentials");
+        }
+        profile[key] = json!(value);
+    }
+    Ok(profile)
+}
+fn withdraw_catalog(e: &V, v: &V) -> Res {
+    let key = field(e, "id")?;
+    let author = field(e, "pubkey")?;
+    if v["confirm"] != "REMOVE" || v["pubkey"] != author {
+        return Err("Confirm the selected merchant with REMOVE");
+    }
+    field(e, "socket").map_err(|_| "Connect the relay first")?;
+    let mut tags = vec![
+        json!(["a", format!("30017:{author}:{key}")]),
+        json!(["k", "30017"]),
+        json!(["k", "30018"]),
+    ];
+    for item in catalog(e)? {
+        tags.push(json!([
+            "a",
+            format!("30018:{author}:{}", field(item, "id")?)
+        ]));
+    }
+    if let Some(profile) = e["profileEvent"].as_str() {
+        tags.push(json!(["e", profile]));
+        tags.push(json!(["k", "0"]));
+    }
+    let event = sign(
+        e,
+        json!({"kind":5,"created_at":now(),"tags":tags,"content":"Merchant requested removal"}),
+    )?;
+    change(E, key, |row| {
+        row["withdrawn"] = json!(true);
+        row["catalogState"] = json!("removal uncertain");
+        row["catalogEvents"] = json!([event["id"]]);
+        Ok(())
+    })?;
+    send(e, json!(["EVENT", event]))?;
+    change(E, key, |row| {
+        row["catalogState"] = json!("removal awaiting relay");
+        Ok(())
+    })
+}
+
+#[test]
+fn merchant_fields_and_customer_separation() {
+    let v = json!({"name":"stall","privateKey":"never","website":"https://example.test"});
+    assert_eq!(
+        merchant_profile(&v).unwrap(),
+        json!({"name":"stall","website":"https://example.test"})
+    );
+    assert!(merchant_profile(&json!({"name":"s","picture":"javascript:alert(1)"})).is_err());
+    let peer = "c".repeat(64);
+    assert_ne!(customer_key("a", &peer), customer_key("b", &peer));
+    assert!(customer_key("a", "bad").is_err());
+}
+
 fn admin(v: V) -> Res {
     let key = field(&v, "id")?;
     let e = get(E, key, None)?;
@@ -441,6 +693,25 @@ fn admin(v: V) -> Res {
         return Err("Disabled");
     }
     match text(&v, "action") {
+        "profile" => Ok(owner_view(change(E, key, |row| {
+            row["profile"] = merchant_profile(&v)?;
+            catalog_changed(row);
+            Ok(())
+        })?)),
+        "withdraw" => Ok(owner_view(withdraw_catalog(&e, &v)?)),
+        "reply-text" => Ok(owner_view(change(E, key, |row| {
+            let product = field(&v, "product")?;
+            if !catalog(row)?.iter().any(|p| p["id"] == product) {
+                return Err("Unknown product");
+            }
+            let message = text(&v, "text");
+            if message.len() > 512 {
+                return Err("Reply too long");
+            }
+            row["replies"][product] = json!(message);
+            Ok(())
+        })?)),
+        "customer" | "customers" | "thread" | "send" | "resend" => chat(&e, &v),
         "connect" => {
             let entry = connect(&e)?;
             Ok(owner_view(publish(&entry)?))
@@ -594,6 +865,9 @@ fn quote(e: &V, items: &V, zone: &str) -> Res<(u64, Vec<V>)> {
 }
 fn checkout(e: &V, v: &V, mut details: V) -> Res {
     let zone = text(v, "shipping_id");
+    if e["withdrawn"] == true {
+        return Err("Catalog withdrawn");
+    }
     let (price, lines) = quote(e, &v["items"], zone)?;
     if !v["expectedTotal"].is_null() && v["expectedTotal"] != price {
         return Err("Price changed, refresh before ordering");
@@ -820,6 +1094,19 @@ fn order(e: &V, amount: u64, details: V) -> Res {
     let mut o = json!({"id":id(),"parent":e["id"],"wallet":e["wallet"],"provider":text(e,"provider"),"amount":amount,"msat":amount*1000,"created":now(),"status":"issuing","details":details});
     let source_id = field(&o, "id")?.to_owned();
     let memo = validate_title(e)?.to_owned();
+    if o["details"]["peer"].is_string() {
+        let replies = o["details"]["items"]
+            .as_array()
+            .ok_or("Missing products")?
+            .iter()
+            .filter_map(|line| {
+                e["replies"][text(line, "product_id")]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            })
+            .collect::<Vec<_>>();
+        o["autoReplies"] = json!(replies);
+    }
     reserve(e, &o)?;
     let (hash, pr, msat) = {
         let inv = h::create_invoice_public(&h::InvoicePublicRequest {
@@ -953,7 +1240,16 @@ fn mark_paid(o: &mut V, timestamp: u64) -> Res<()> {
     Ok(())
 }
 fn fulfill(key: &str) -> Res {
-    change(O, key, |o| mark_paid(o, now()))
+    tx(|t| {
+        let mut o = get(O, key, Some(t))?;
+        let initial = o["status"] == "pending";
+        mark_paid(&mut o, now())?;
+        if initial {
+            queue_auto(t, &o)?;
+        }
+        put(O, &o, Some(t))?;
+        Ok(o)
+    })
 }
 fn accept_late(e: &V, key: &str) -> Res {
     tx(|t| {
@@ -965,6 +1261,7 @@ fn accept_late(e: &V, key: &str) -> Res {
         adjust(&mut current, &o, false)?;
         o["status"] = json!("paid");
         notification(&mut o);
+        queue_auto(t, &o)?;
         put(E, &current, Some(t))?;
         put(O, &o, Some(t))?;
         Ok(owner_view(o))
@@ -1089,6 +1386,12 @@ fn maintain(v: V) -> Res {
         {
             notify(&connected, o)?;
         }
+        for m in rows(M, json!({"parent":e["id"],"provider":"queue"}), 0)?
+            .iter()
+            .take(2)
+        {
+            send_message(&connected, m)?;
+        }
     }
     Ok(json!({"ok":true}))
 }
@@ -1155,10 +1458,13 @@ fn subscribe(e: &V, force: bool) -> Res {
     })
 }
 fn reply(e: &V, peer: &str, data: V) -> Res<String> {
+    send_text(e, peer, &data.to_string())
+}
+fn send_text(e: &V, peer: &str, body: &str) -> Res<String> {
     let msg = nip::EncryptInput {
         private_key: field(e, "privateKey")?.into(),
         public_key: peer.into(),
-        plaintext: data.to_string(),
+        plaintext: body.to_owned(),
     };
     let content = if KIND == 4 {
         nip::nip04_encrypt(&msg)
@@ -1185,6 +1491,8 @@ fn catalog_ack(e: &mut V, event: &str, accepted: bool) -> bool {
         e["catalogState"] = json!("rejected");
     } else if complete && e["catalogState"] == "awaiting relay" {
         e["catalogState"] = json!("accepted");
+    } else if complete && e["catalogState"] == "removal awaiting relay" {
+        e["catalogState"] = json!("removal accepted");
     }
     true
 }
@@ -1213,13 +1521,17 @@ fn relay_control(socket: &str, frame: &V) -> Res<()> {
                 return Ok(());
             };
             if !catalog_ack(&mut e, event, accepted) {
-                if let Some(mut o) = rows(O, json!({"parent":e["id"],"provider":event}), 0)?.pop()
-                    && o["parent"] == e["id"]
-                    && o["provider"] == event
-                {
-                    o["provider"] = V::Null;
-                    o["delivery"] = json!(if accepted { "accepted" } else { "rejected" });
-                    put(O, &o, None)?;
+                for table in [O, M] {
+                    if let Some(mut o) =
+                        rows(table, json!({"parent":e["id"],"provider":event}), 0)?.pop()
+                        && o["parent"] == e["id"]
+                        && o["provider"] == event
+                    {
+                        o["provider"] = V::Null;
+                        o["delivery"] = json!(if accepted { "accepted" } else { "rejected" });
+                        put(table, &o, None)?;
+                        break;
+                    }
                 }
                 return Ok(());
             }
@@ -1289,7 +1601,20 @@ fn relay(v: V) -> Res {
     } else {
         nip::nip44_decrypt(&data)
     };
-    let request: V = serde_json::from_str(&value.plaintext).map_err(|_| "Invalid request")?;
+    let request: V = serde_json::from_str(&value.plaintext).unwrap_or_default();
+    let order = request["type"] == 0;
+    let message = if order {
+        let reference = field(&request, "id")?;
+        if reference.len() > 100 {
+            return Err("Invalid order reference");
+        }
+        format!("Order {reference}")
+    } else {
+        if value.plaintext.trim().is_empty() || value.plaintext.len() > 2000 {
+            return Err("Invalid customer message");
+        }
+        value.plaintext
+    };
     let event_id = field(event, "id")?;
     tx(|t| {
         if h::storage_get(&h::StorageGetRequest {
@@ -1302,11 +1627,22 @@ fn relay(v: V) -> Res {
         {
             return Err("Duplicate request");
         }
+        let mut c = customer(t, field(&e, "id")?, peer)?;
+        write_message(t, &mut c, &message, "received", "")?;
+        put(C, &c, Some(t))?;
         put("inbox", &json!({"id":event_id,"parent":e["id"]}), Some(t))
     })?;
-    incoming(&e, peer, &request)
+    if order {
+        incoming(&e, peer, &request)
+    } else {
+        Ok(json!({"received":true}))
+    }
 }
 
 fn show(v: V) -> Res {
-    Ok(public(&active(field(&v, "id")?)?))
+    let e = active(field(&v, "id")?)?;
+    if e["withdrawn"] == true {
+        return Err("Catalog withdrawn");
+    }
+    Ok(public(&e))
 }
