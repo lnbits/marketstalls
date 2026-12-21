@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "tables": {
     "entries": {
       "fields": [
@@ -98,6 +98,30 @@
       ]
     },
     "messages": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "wallet",
+          "type": "string"
+        },
+        {
+          "name": "provider",
+          "type": "string"
+        },
+        {
+          "name": "parent",
+          "type": "string"
+        },
+        {
+          "name": "data_json",
+          "type": "string"
+        }
+      ]
+    },
+    "history": {
       "fields": [
         {
           "name": "id",

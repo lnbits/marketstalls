@@ -1,4 +1,7 @@
 use lnbits::extension::host as h;
+mod history;
+mod invoices;
+use invoices::*;
 use serde_json::{Value as V, json};
 wit_bindgen::generate!({path:"wasm/marketstalls.wit",world:"marketstalls", generate_all});
 type Res<T = V> = Result<T, &'static str>;
@@ -114,6 +117,7 @@ fn owner_view(mut v: V) -> V {
         "socket",
         "catalogEvents",
         "refresh",
+        "restoreRequest",
         "autoReplies",
         "schedule",
         "access",
@@ -178,7 +182,7 @@ fn manage(v: V) -> Res {
         "disconnect" => disconnect(&get(E, field(&v, "id")?, None)?),
         "toggle" => {
             let e = change(E, field(&v, "id")?, |e| {
-                if !e["privateKey"].is_string() {
+                if !e["privateKey"].is_string() && !e["merchant"].is_string() {
                     return Err("Identity retired");
                 }
                 e["active"] = json!(e["active"] != true);
@@ -509,6 +513,9 @@ fn notify(e: &V, o: &V) -> Res<()> {
     let reference = field(&o["details"], "reference")?;
     let message = match text(o, "status") {
         "pending" => {
+            if !superseded(o).is_empty() && receipt(json!({"id":o["id"]}))?["status"] != "pending" {
+                return Err("Check settlement before sending a replacement");
+            }
             let status = invoice_status(o, field(o, "hash")?)?;
             if !status.pending || status.failed || status.paid || !o["pr"].is_string() {
                 return Err("Reconcile original order");
@@ -853,7 +860,9 @@ fn withdraw_catalog(e: &V, v: &V) -> Res {
             format!("30018:{author}:{}", field(item, "id")?)
         ]));
     }
-    if let Some(profile) = e["profileEvent"].as_str() {
+    if let Some(profile) = e["profileEvent"].as_str()
+        && rows(E, json!({"parent":author}), 0)?.len() == 1
+    {
         tags.push(json!(["e", profile]));
         tags.push(json!(["k", "0"]));
     }
@@ -895,11 +904,11 @@ fn admin(v: V) -> Res {
         return Err("Disabled");
     }
     match text(&v, "action") {
-        "profile" => Ok(owner_view(change(E, key, |row| {
-            row["profile"] = merchant_profile(&v)?;
-            catalog_changed(row);
-            Ok(())
-        })?)),
+        "profile" => update_profile(&e, merchant_profile(&v)?),
+        "restore-history" => history::start(&e),
+        "history" => history::page(&e, &v),
+        "adopt-profile" => update_profile(&e, history::profile(&e, &v)?),
+        "replace" => replace(&e, &v),
         "withdraw" => Ok(owner_view(withdraw_catalog(&e, &v)?)),
         "restore-order" => restore_order(&e, &v),
         "reply-text" => Ok(owner_view(change(E, key, |row| {
@@ -916,7 +925,9 @@ fn admin(v: V) -> Res {
         })?)),
         "customer" | "customers" | "thread" | "send" | "resend" | "refresh-profile" => chat(&e, &v),
         "connect" => {
-            let entry = connect(&e)?;
+            let mut live = e.clone();
+            live["historyOnly"] = json!(false);
+            let entry = connect(&live)?;
             Ok(owner_view(publish(&entry)?))
         }
         "product" | "retire" => Ok(owner_view(change(E, key, |row| {
@@ -1134,9 +1145,14 @@ fn same_cart(o: &V, v: &V, customer: &V) -> bool {
 fn previous(e: &V, customer: &V) -> Res<Option<V>> {
     let peer = reference_owner(customer);
     let reference = field(customer, "reference")?;
+    let scope = if customer["peer"].is_string() {
+        merchant_id(e)?
+    } else {
+        field(e, "id")?
+    };
     let records = rows(
         "inbox",
-        json!({"parent":e["id"],"provider":peer,"wallet":reference}),
+        json!({"parent":scope,"provider":peer,"wallet":reference}),
         0,
     )?;
     let Some(row) = records.first() else {
@@ -1161,7 +1177,7 @@ fn restore_order(e: &V, v: &V) -> Res {
     let event: V = serde_json::from_str(raw).map_err(|_| "Invalid event JSON")?;
     if event["kind"] != KIND
         || num(&event, "created_at") == 0
-        || num(&event, "created_at") >= num(e, "created")
+        || num(&event, "created_at") >= merchant_created(e)?
         || !event["tags"]
             .as_array()
             .is_some_and(|tags| tags.iter().any(|t| t[0] == "p" && t[1] == e["pubkey"]))
@@ -1172,13 +1188,11 @@ fn restore_order(e: &V, v: &V) -> Res {
     {
         return Err("Expected an older signed order addressed to this merchant");
     }
-    let peer = field(&event, "pubkey")?;
-    let plaintext = nip::nip04_decrypt(&nip::DecryptInput {
-        private_key: field(e, "privateKey")?.into(),
-        public_key: peer.into(),
-        ciphertext: event["content"].as_str().ok_or("Missing message")?.into(),
-    })
-    .plaintext;
+    archive(e, &event, false)
+}
+fn archive(e: &V, event: &V, relay: bool) -> Res {
+    let peer = field(event, "pubkey")?;
+    let plaintext = decrypt_message(e, event, peer, relay)?;
     let request: V = serde_json::from_str(&plaintext).map_err(|_| "Expected an encrypted order")?;
     let reference = field(&request, "id")?;
     let items = request["items"].as_array().ok_or("Missing order lines")?;
@@ -1196,7 +1210,7 @@ fn restore_order(e: &V, v: &V) -> Res {
     if previous(e, &details)?.is_some() {
         return Err("Known order reference");
     }
-    let event_id = field(&event, "id")?;
+    let event_id = field(event, "id")?;
     let archived = json!({"id":id(),"parent":e["id"],"created":event["created_at"],"status":"archived","details":details,"event":event_id});
     tx(|t| {
         if h::storage_get(&h::StorageGetRequest {
@@ -1211,12 +1225,28 @@ fn restore_order(e: &V, v: &V) -> Res {
         }
         put(
             "inbox",
-            &json!({"id":event_id,"parent":e["id"],"wallet":reference,"provider":peer,"order":archived["id"]}),
+            &json!({"id":event_id,"parent":merchant_id(e)?,"wallet":reference,"provider":peer,"order":archived["id"]}),
             Some(t),
         )?;
         put(O, &archived, Some(t))?;
         Ok(owner_view(archived))
     })
+}
+fn matches_catalog(e: &V, request: &V) -> bool {
+    let Some(items) = request["items"].as_array() else {
+        return false;
+    };
+    let Ok(products) = catalog(e) else {
+        return false;
+    };
+    (request["stall_id"].is_null() || request["stall_id"] == e["id"])
+        && !items.is_empty()
+        && items.len() <= 25
+        && items.iter().all(|i| {
+            products
+                .iter()
+                .any(|product| product["id"] == i["product_id"])
+        })
 }
 fn incoming(e: &V, peer: &str, v: &V) -> Res {
     if v["type"] != 0 {
@@ -1311,7 +1341,7 @@ fn reserve(e: &V, o: &V) -> Res<()> {
         // the inventory change before invoking the invoice host.
         put(
             "inbox",
-            &json!({"id":id(),"parent":e["id"],"wallet":o["details"]["reference"],"provider":reference_owner(&o["details"]),"order":o["id"]}),
+            &json!({"id":id(),"parent":if o["details"]["peer"].is_string() {merchant_id(e)?} else {field(e,"id")?},"wallet":o["details"]["reference"],"provider":reference_owner(&o["details"]),"order":o["id"]}),
             Some(t),
         )?;
         put(E, &current, Some(t))?;
@@ -1323,10 +1353,7 @@ fn release(e: &V, key: &str) -> Res {
     if o["parent"] != e["id"] || o["status"] != "pending" {
         return Err("Order not pending");
     }
-    let status = invoice_status(&o, field(&o, "hash")?)?;
-    if !status.failed || status.paid || status.pending {
-        return Err("Payment not definitively failed");
-    }
+    require_failed(&o)?;
     tx(|t| {
         let mut current = get(E, field(e, "id")?, Some(t))?;
         let mut saved = get(O, key, Some(t))?;
@@ -1375,8 +1402,7 @@ fn order(e: &V, amount: u64, details: V) -> Res {
         return Err("Invalid invoice amount");
     }
     let mut o = json!({"id":id(),"parent":e["id"],"wallet":e["wallet"],"provider":text(e,"provider"),"amount":amount,"msat":amount*1000,"created":now(),"status":"issuing","details":details});
-    let source_id = field(&o, "id")?.to_owned();
-    let memo = validate_title(e)?.to_owned();
+    validate_title(e)?;
     if o["details"]["peer"].is_string() {
         let replies = o["details"]["items"]
             .as_array()
@@ -1391,6 +1417,12 @@ fn order(e: &V, amount: u64, details: V) -> Res {
         o["autoReplies"] = json!(replies);
     }
     reserve(e, &o)?;
+    issue(e, o)
+}
+fn issue(e: &V, mut o: V) -> Res {
+    let source_id = field(&o, "id")?.to_owned();
+    let amount = num(&o, "amount");
+    let memo = validate_title(e)?.to_owned();
     let (hash, pr, msat) = {
         let inv = h::create_invoice_public(&h::InvoicePublicRequest {
             source_id: source_id.clone(),
@@ -1403,7 +1435,7 @@ fn order(e: &V, amount: u64, details: V) -> Res {
         });
         (inv.payment_hash, inv.payment_request, amount * 1000)
     };
-    if hash.is_empty() || pr.is_empty() || msat == 0 {
+    if hash.is_empty() || pr.is_empty() || msat == 0 || superseded(&o).contains(&json!(hash)) {
         return Err("Invoice binding unavailable");
     }
     o["hash"] = json!(hash);
@@ -1420,6 +1452,12 @@ fn order(e: &V, amount: u64, details: V) -> Res {
     invoice_response(e, &o)
 }
 fn invoice_response(e: &V, o: &V) -> Res {
+    if !superseded(o).is_empty()
+        && o["status"] == "pending"
+        && receipt(json!({"id":o["id"]}))?["status"] != "pending"
+    {
+        return Err("Check the original receipt before paying");
+    }
     match text(o, "status") {
         "pending" if o["pr"].is_string() => Ok(
             json!({"id":o["id"],"pr":o["pr"],"amount":o["amount"],"routes":[],"successAction":{"tag":"url","description":"View receipt","url":format!("{}/ext/{APP}/r/{}",text(e,"origin"),text(o,"id"))}}),
@@ -1433,16 +1471,16 @@ fn matches(o: &V, event: &V) -> bool {
         && event["pending"] == false
         && event["extension"] == APP
         && event["walletId"] == o["wallet"]
-        && event["paymentHash"] == o["hash"]
+        && (event["paymentHash"] == o["hash"] || superseded(o).contains(&event["paymentHash"]))
         && event["amount"] == o["msat"]
         && event["extra"]["source_id"] == o["id"]
         && num(o, "msat") > 0
-        && !text(o, "hash").is_empty()
+        && !text(event, "paymentHash").is_empty()
 }
 fn invoice_status(o: &V, hash: &str) -> Res<h::InvoiceStatusResponse> {
     if hash.len() != 64
         || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-        || (o["status"] != "issuing" && o["hash"] != hash)
+        || (o["hash"].is_string() && o["hash"] != hash && !superseded(o).contains(&json!(hash)))
     {
         return Err("Invalid invoice reference");
     }
@@ -1456,56 +1494,6 @@ fn invoice_status(o: &V, hash: &str) -> Res<h::InvoiceStatusResponse> {
         return Err("Payment amount mismatch");
     }
     Ok(s)
-}
-fn bind(o: &mut V, hash: &str) -> Res<()> {
-    invoice_status(o, hash)?;
-    if o["status"] == "issuing" {
-        o["hash"] = json!(hash);
-        o["status"] = json!("pending");
-        put(O, o, None)?;
-    }
-    Ok(())
-}
-fn reconcile(e: &V, v: &V) -> Res {
-    let key = field(v, "order")?;
-    let mut o = get(O, key, None)?;
-    if o["parent"] != e["id"] || o["wallet"] != e["wallet"] {
-        return Err("Unknown order");
-    }
-    if matches!(text(&o, "status"), "issuing" | "pending" | "released") {
-        let hash = if o["status"] == "issuing" {
-            field(v, "hash")?
-        } else {
-            field(&o, "hash")?
-        }
-        .to_lowercase();
-        bind(&mut o, &hash)?;
-        let r = h::refresh_payment(&h::RefreshPaymentRequest {
-            wallet_id: field(&o, "wallet")?.into(),
-            checking_id: hash.clone(),
-        });
-        if r.payment_hash != hash || r.amount_msat != num(&o, "msat") {
-            return Err("Payment mismatch");
-        }
-    }
-    receipt(json!({"id":key}))
-}
-fn settle(event: V) -> Res {
-    let key = field(&event["extra"], "source_id")?;
-    let mut o = get(O, key, None)?;
-    if o["status"] == "issuing" {
-        let hash = field(&event, "paymentHash")?;
-        o["hash"] = json!(hash);
-        if !matches(&o, &event) {
-            return Err("Unrelated payment");
-        }
-        bind(&mut o, hash)?;
-    }
-    if !matches(&o, &event) {
-        return Err("Unrelated payment");
-    }
-    fulfill(key)?;
-    Ok(json!({"ok":true}))
 }
 fn mark_paid(o: &mut V, timestamp: u64) -> Res<()> {
     match text(o, "status") {
@@ -1522,18 +1510,6 @@ fn mark_paid(o: &mut V, timestamp: u64) -> Res<()> {
     o["settled"] = json!(timestamp);
     Ok(())
 }
-fn fulfill(key: &str) -> Res {
-    tx(|t| {
-        let mut o = get(O, key, Some(t))?;
-        let initial = o["status"] == "pending";
-        mark_paid(&mut o, now())?;
-        if initial {
-            queue_auto(t, &o)?;
-        }
-        put(O, &o, Some(t))?;
-        Ok(o)
-    })
-}
 fn accept_late(e: &V, key: &str) -> Res {
     tx(|t| {
         let mut current = get(E, field(e, "id")?, Some(t))?;
@@ -1549,30 +1525,6 @@ fn accept_late(e: &V, key: &str) -> Res {
         put(O, &o, Some(t))?;
         Ok(owner_view(o))
     })
-}
-fn receipt(v: V) -> Res {
-    let key = field(&v, "id")?;
-    let mut o = get(O, key, None)?;
-    if o["status"] == "archived" {
-        return Err("Receipt unavailable");
-    }
-    if matches!(text(&o, "status"), "pending" | "released") {
-        let s = invoice_status(&o, field(&o, "hash")?)?;
-        if s.paid && !s.failed && !s.pending {
-            o = fulfill(key)?;
-        } else if o["status"] == "pending" && s.failed && !s.pending && !s.paid {
-            // Keep the reservation until an explicit, independently checked release.
-            return Ok(json!({"status":"failed","amount":o["amount"]}));
-        }
-    }
-    let mut out = json!({"status":o["status"],"amount":o["amount"]});
-    if o["status"] == "pending" && o["pr"].is_string() {
-        out["pr"] = o["pr"].clone();
-    }
-    if o["status"] == "shipped" {
-        out["tracking"] = o["tracking"].clone();
-    }
-    Ok(out)
 }
 #[test]
 fn repeated_checkout_is_bound_to_the_original_customer_and_basket() {
@@ -1636,7 +1588,20 @@ fn identity(e: &mut V, v: &V) -> Res<()> {
     }
     e["relay"] = json!(url.as_str());
     let private = text(v, "importKey");
-    if private.is_empty() {
+    if !text(v, "merchant").is_empty() {
+        let root = get(E, field(v, "merchant")?, None)?;
+        if !private.is_empty() || !root["privateKey"].is_string() || root["active"] != true {
+            return Err("Choose an active merchant instead of importing a key");
+        }
+        // Keep shared profile edits bounded and transactional.
+        if rows(E, json!({"parent":root["pubkey"]}), 0)?.len() >= 10 {
+            return Err("This merchant already has ten stalls");
+        }
+        e["merchant"] = root["id"].clone();
+        e["pubkey"] = root["pubkey"].clone();
+        e["profile"] = root["profile"].clone();
+        e["imported"] = json!(true);
+    } else if private.is_empty() {
         let keys = nip::generate_keypair();
         e["privateKey"] = json!(keys.private_key);
         e["pubkey"] = json!(keys.public_key);
@@ -1645,7 +1610,7 @@ fn identity(e: &mut V, v: &V) -> Res<()> {
             private_key: private.into(),
         })
         .public_key;
-        // A single subscription must be responsible for a merchant's orders.
+        // Link explicitly to an existing identity. Never duplicate its secret.
         if !rows(E, json!({"parent":public}), 0)?.is_empty() {
             return Err("Merchant key already used by another stall");
         }
@@ -1656,9 +1621,52 @@ fn identity(e: &mut V, v: &V) -> Res<()> {
     e["parent"] = e["pubkey"].clone();
     Ok(())
 }
+fn merchant_id(e: &V) -> Res<&str> {
+    field(
+        e,
+        if e["merchant"].is_string() {
+            "merchant"
+        } else {
+            "id"
+        },
+    )
+}
+fn merchant_created(e: &V) -> Res<u64> {
+    // A linked stall must not claim messages still eligible for live
+    // checkout at an older sibling.
+    if e["merchant"].is_string() {
+        return Ok(num(&get(E, merchant_id(e)?, None)?, "created"));
+    }
+    Ok(num(e, "created"))
+}
+fn signing_key(e: &V) -> Res<String> {
+    if e["merchant"].is_string() {
+        let root = get(E, merchant_id(e)?, None)?;
+        if root["pubkey"] != e["pubkey"] {
+            return Err("Merchant changed");
+        }
+        return Ok(field(&root, "privateKey")?.to_owned());
+    }
+    Ok(field(e, "privateKey")?.to_owned())
+}
+fn update_profile(e: &V, profile: V) -> Res {
+    let mut group = rows(E, json!({"parent":field(e,"pubkey")?}), 0)?;
+    let root = merchant_id(e)?;
+    tx(|t| {
+        for stall in &mut group {
+            if merchant_id(stall)? != root {
+                return Err("Merchant changed");
+            }
+            stall["profile"] = profile.clone();
+            catalog_changed(stall);
+            put(E, stall, Some(t))?;
+        }
+        Ok(json!({"updated":group.len()}))
+    })
+}
 fn sign(e: &V, event: V) -> Res {
     let result = nip::sign_event(&nip::SignedInput {
-        private_key: field(e, "privateKey")?.into(),
+        private_key: signing_key(e)?,
         event_json: event.to_string(),
     });
     serde_json::from_str(&result.event_json).map_err(|_| "Invalid signature response")
@@ -1680,6 +1688,10 @@ fn maintain(v: V) -> Res {
     let e = get(E, field(&v["data"], "id")?, None)?;
     if e["active"] == true && e["schedule"] == v["scheduleId"] && e["schedule"].is_string() {
         let connected = subscribe(&e, false)?;
+        history::resume(&connected)?;
+        if connected["historyOnly"] == true {
+            return Ok(json!({"ok":true}));
+        }
         let r = &connected["refresh"];
         if r.is_object() && (num(r, "expires") <= now() || r["socket"] != connected["socket"]) {
             finish_profile(
@@ -1713,6 +1725,10 @@ fn disconnect(e: &V) -> Res {
     let saved = change(E, field(e, "id")?, |row| {
         row["subscription"] = json!("disconnected");
         row["schedule"] = V::Null;
+        if row["restoreRequest"].is_object() {
+            row["restoreState"] = json!("cancelled");
+            row["restoreRequest"] = V::Null;
+        }
         row["socket"] = V::Null;
         Ok(())
     })?;
@@ -1744,6 +1760,7 @@ fn connect(e: &V) -> Res {
         let job: V =
             serde_json::from_str(&saved.schedule_json).map_err(|_| "Invalid schedule response")?;
         change(E, key, |row| {
+            row["historyOnly"] = json!(e["historyOnly"] == true);
             row["schedule"] = json!(field(&job, "id")?);
             Ok(())
         })?;
@@ -1756,18 +1773,28 @@ fn subscribe(e: &V, force: bool) -> Res {
         url: field(e, "relay")?.into(),
         name: Some(key.into()),
     });
-    if !force && e["socket"] == c.connection_id && e["subscription"] != "rejected" {
+    let stale =
+        e["subscription"] == "requested" && now().saturating_sub(num(e, "requestedAt")) > 90;
+    if !force && !stale && e["socket"] == c.connection_id && e["subscription"] != "rejected" {
         return Ok(e.clone());
     }
     let mut current = e.clone();
     current["socket"] = json!(c.connection_id);
-    send(
-        &current,
-        json!(["REQ",key,{"kinds":[KIND],"#p":[e["pubkey"]],"since":now().saturating_sub(300)}]),
-    )?;
+    if e["historyOnly"] != true {
+        send(
+            &current,
+            json!(["REQ",key,{"kinds":[KIND],"#p":[e["pubkey"]],"since":now().saturating_sub(300)}]),
+        )?;
+    }
     change(E, key, |entry| {
         entry["socket"] = current["socket"].clone();
-        entry["subscription"] = json!("requested");
+        entry["historyOnly"] = json!(e["historyOnly"] == true);
+        entry["requestedAt"] = json!(now());
+        entry["subscription"] = json!(if e["historyOnly"] == true {
+            "history only"
+        } else {
+            "requested"
+        });
         Ok(())
     })
 }
@@ -1776,7 +1803,7 @@ fn reply(e: &V, peer: &str, data: V) -> Res<String> {
 }
 fn send_text(e: &V, peer: &str, body: &str) -> Res<String> {
     let msg = nip::EncryptInput {
-        private_key: field(e, "privateKey")?.into(),
+        private_key: signing_key(e)?,
         public_key: peer.into(),
         plaintext: body.to_owned(),
     };
@@ -1876,6 +1903,43 @@ fn catalog_acceptance_requires_all_current_events() {
     assert!(!catalog_ack(&mut e, "e", true));
     assert_eq!(e["catalogState"], "stale");
 }
+// A signed event can still contain invalid ciphertext. A host decryption
+// failure traps the invocation and closes the socket. Keep an owner-scoped
+// marker across that boundary so reconnecting cannot trap on the same event
+// forever. A manual import can still retry after an interrupted host call.
+fn decrypt_message(e: &V, event: &V, peer: &str, relay: bool) -> Res<String> {
+    let data = nip::DecryptInput {
+        private_key: signing_key(e)?,
+        public_key: peer.into(),
+        ciphertext: event["content"].as_str().ok_or("Invalid content")?.into(),
+    };
+    let key = format!("decrypt-{}-{}", merchant_id(e)?, field(event, "id")?);
+    if relay {
+        if h::storage_get(&h::StorageGetRequest {
+            table: "inbox".into(),
+            id: key.clone(),
+            tx_id: None,
+        })
+        .data_json
+        .is_some()
+        {
+            return Err("Previous decryption interrupted");
+        }
+        put("inbox", &json!({"id":key,"parent":merchant_id(e)?}), None)?;
+    }
+    let plaintext = nip::nip04_decrypt(&data).plaintext;
+    if relay
+        && !h::storage_delete(&h::StorageDeleteRequest {
+            table: "inbox".into(),
+            id: key,
+            tx_id: None,
+        })
+        .ok
+    {
+        return Err("Could not clear decryption marker");
+    }
+    Ok(plaintext)
+}
 fn relay(v: V) -> Res {
     if v["type"] == "closed" {
         relay_control(field(&v, "connectionId")?, &V::Null)?;
@@ -1885,6 +1949,13 @@ fn relay(v: V) -> Res {
         return Ok(json!({}));
     }
     let frame: V = serde_json::from_str(text(&v, "text")).map_err(|_| "Invalid message")?;
+    if frame[1]
+        .as_str()
+        .is_some_and(|s| s.starts_with(history::PREFIX))
+    {
+        history::frame(field(&v, "connectionId")?, &frame)?;
+        return Ok(json!({}));
+    }
     if frame[1]
         .as_str()
         .is_some_and(|s| s.starts_with(PROFILE_PREFIX))
@@ -1899,6 +1970,7 @@ fn relay(v: V) -> Res {
     let e = active(frame[1].as_str().ok_or("Unknown subscription")?)?;
     let event = &frame[2];
     if field(&v, "connectionId")? != field(&e, "socket")?
+        || e["historyOnly"] == true
         || event["kind"] != KIND
         || (e["imported"] == true && num(event, "created_at") < num(&e, "created"))
         || num(event, "created_at").abs_diff(now()) > 300
@@ -1913,29 +1985,25 @@ fn relay(v: V) -> Res {
         return Err("Untrusted message");
     }
     let peer = field(event, "pubkey")?;
-    let data = nip::DecryptInput {
-        private_key: field(&e, "privateKey")?.into(),
-        public_key: peer.into(),
-        ciphertext: event["content"].as_str().ok_or("Invalid content")?.into(),
-    };
-    let value = if KIND == 4 || data.ciphertext.contains("?iv=") {
-        nip::nip04_decrypt(&data)
-    } else {
-        nip::nip44_decrypt(&data)
-    };
-    let request: V = serde_json::from_str(&value.plaintext).unwrap_or_default();
+    let plaintext = decrypt_message(&e, event, peer, true)?;
+    let request: V = serde_json::from_str(&plaintext).unwrap_or_default();
     let order = request["type"] == 0;
     let message = if order {
+        // Linked stalls may receive the same DM. Only the matching catalog
+        // may claim its event ID or record the buyer in its inbox.
+        if !matches_catalog(&e, &request) {
+            return Err("Order belongs to another catalog");
+        }
         let reference = field(&request, "id")?;
         if reference.len() > 100 {
             return Err("Invalid order reference");
         }
         format!("Order {reference}")
     } else {
-        if value.plaintext.trim().is_empty() || value.plaintext.len() > 2000 {
+        if plaintext.trim().is_empty() || plaintext.len() > 2000 {
             return Err("Invalid customer message");
         }
-        value.plaintext
+        plaintext
     };
     let event_id = field(event, "id")?;
     tx(|t| {
@@ -1967,4 +2035,22 @@ fn show(v: V) -> Res {
         return Err("Catalog withdrawn");
     }
     Ok(public(&e))
+}
+
+#[test]
+fn linked_stalls_accept_only_their_own_orders() {
+    let a = json!({"id":"a","products":[{"id":"coffee"}]});
+    let b = json!({"id":"b","merchant":"a","products":[{"id":"tea"}]});
+    assert_eq!(merchant_id(&a).unwrap(), merchant_id(&b).unwrap());
+    let req = json!({"items":[{"product_id":"tea"}]});
+    assert!(!matches_catalog(&a, &req));
+    assert!(matches_catalog(&b, &req));
+    assert!(!matches_catalog(
+        &b,
+        &json!({"stall_id":"a","items":req["items"]})
+    ));
+    assert!(!matches_catalog(
+        &b,
+        &json!({"items":[{"product_id":"coffee"},{"product_id":"tea"}]})
+    ));
 }

@@ -298,6 +298,66 @@ function messages() {
   )
 }
 
+const archive = ref(null)
+async function openHistory(stall, offset = 0) {
+  const { events } = await call('/manage', 'POST', {
+    action: 'history',
+    id: stall.id,
+    offset,
+  })
+  archive.value = { stall, offset, events }
+}
+function historyPage() {
+  const { stall, offset, events } = archive.value
+  const back = async () => {
+    await reload()
+    archive.value = null
+  }
+  return card(
+    h('h2', 'Merchant history · ' + stall.title),
+    note(stall.pubkey),
+    note(
+      'Signed snapshots only. Prior invoice and shipping reports do not establish settlement. Archived customer orders are listed under Orders.',
+    ),
+    button('Back to stalls', back),
+    button('Refresh history', () => openHistory(stall, offset)),
+    offset > 0 && button('Previous', () => openHistory(stall, offset - 10)),
+    events.length === 10 &&
+      button('Next', () => openHistory(stall, offset + 10)),
+    !events.length && note('No restored merchant events yet.'),
+    ...events.map((item) =>
+      h('article', { key: item.id }, [
+        h(
+          'strong',
+          {
+            0: 'Profile',
+            4: 'Reported order update',
+            30017: 'Stall',
+            30018: 'Product',
+          }[item.kind],
+        ),
+        note(new Date(item.created * 1000).toLocaleString()),
+        detail(item.content),
+        item.kind === 0 &&
+          h('details', [
+            h('summary', 'Restore this public profile'),
+            note(
+              'This replaces the profile on every stall sharing this identity. Review the fields before applying.',
+            ),
+            button('Apply to all linked stalls', async () => {
+              await action({
+                action: 'adopt-profile',
+                id: stall.id,
+                record: item.id,
+                event: item.event,
+              })
+              archive.value = null
+            }),
+          ]),
+      ]),
+    ),
+  )
+}
 function entry(e) {
   const change = (name, data = {}) =>
     action({ action: name, id: e.id, ...data })
@@ -317,10 +377,37 @@ function entry(e) {
       note('Review the catalog and publish the latest changes.'),
     button(e.active ? 'Pause' : 'Resume', () => change('toggle')),
     e.active && [
+      !e.merchant &&
+        h('details', [
+          h('summary', 'Add stall for this merchant'),
+          note(
+            'Share this identity and profile. Each stall has its own wallet, products, shipping and relay connection.',
+          ),
+          form(
+            fields.replace(' importKey:password', ''),
+            'Create linked stall',
+            (v) => action({ ...v, action: 'create', origin, merchant: e.id }),
+            { relay: e.relay, wallet: e.wallet },
+          ),
+        ]),
+      e.merchant && note('Shared merchant · ' + e.merchant),
+      h('details', [
+        h('summary', 'Restore relay history'),
+        note(
+          'Request older signed merchant events and encrypted orders from this relay. Nothing will be published, invoiced or reserved by the import. Disconnect to stop.',
+        ),
+        e.restoreState && note('History · ' + e.restoreState),
+        e.restorePartial &&
+          note(
+            'Partial history. Some events were invalid, conflicting or unreadable. Review missing orders with the customer.',
+          ),
+        button('Start history sync', () => change('restore-history')),
+        button('View merchant history', () => openHistory(e)),
+      ]),
       h('details', [
         h('summary', 'Restore an old order'),
         note(
-          'Paste a signed customer event from before this stall was created. Restored orders are read-only and have no verified payment or stock reservation.',
+          'Paste a signed customer event from before the original merchant stall was created. Restored orders are read-only and have no verified payment or stock reservation.',
         ),
         form('signedEvent', 'Restore order', (data) =>
           change('restore-order', data),
@@ -341,7 +428,7 @@ function entry(e) {
       h('details', [
         h('summary', 'Public merchant profile'),
         note(
-          'These fields will be public on the storefront and in the next signed catalog publication.',
+          'This profile is shared across all stalls with the same merchant key. Changes appear on their storefronts and in future catalog publications.',
         ),
         form(
           'name display_name about picture:url banner:url website:url nip05 lud16',
@@ -353,7 +440,7 @@ function entry(e) {
       h('details', [
         h('summary', 'Withdraw catalog'),
         note(
-          'Close the storefront and request relay removal of the merchant profile, stall and products. Other copies may remain. Orders and local keys are retained.',
+          'Close this storefront and request relay removal of the stall and products. Shared profiles are retained. The relay can keep copies.',
         ),
         form('confirm', 'Request removal', (data) =>
           change('withdraw', { ...data, pubkey: e.pubkey }),
@@ -496,17 +583,42 @@ function record(o) {
         note('Total · ' + o.details.total + ' ' + o.details.currency),
       ]),
     o.delivery && note('Relay notification · ' + o.delivery),
-    o.status === 'issuing' && [
+    o.superseded?.length > 0 && [
+      note('Replaced invoices · ' + o.superseded.length),
+      h('details', [
+        h('summary', 'Invoice history'),
+        note('Superseded payment hashes'),
+        detail(o.superseded),
+        o.hash && note('Latest · ' + o.hash),
+        o.paidHashes?.length && note('Settled · ' + o.paidHashes.join(', ')),
+      ]),
+    ],
+    o.paidHashes?.length > 1 &&
+      note(
+        'Multiple payments received. Fulfill only once. Verify the extra payment with the buyer before arranging a refund.',
+      ),
+    (o.status === 'issuing' || (!o.hash && o.superseded?.length)) && [
       note(
         'Issuance interrupted. Match the source ID in the wallet before binding this invoice.',
       ),
       form('hash', 'Reconcile invoice', (data) => change('reconcile', data)),
     ],
-    ['pending', 'released'].includes(o.status) &&
+    (['pending', 'released'].includes(o.status) ||
+      (o.hash && o.superseded?.length > 0)) &&
       button('Check settlement', () => change('reconcile')),
     result.value?.order === o.id && note('Last check · ' + result.value.status),
-    o.status === 'pending' &&
+    o.status === 'pending' && [
+      h('details', [
+        h('summary', 'Replace failed invoice'),
+        note(
+          'Check settlement first to detect expiry. Only definitively failed invoices can be replaced. The amount, stock reservation and receipt stay the same. Ask the buyer to refresh their receipt, or resend the new invoice through Nostr.',
+        ),
+        button('Issue replacement', () =>
+          change('replace', { expectedHash: o.hash }),
+        ),
+      ]),
       button('Release failed order', () => change('release')),
+    ],
     o.status === 'late' && [
       note(
         'Paid after release. Review availability before reserving this stock again.',
@@ -524,6 +636,7 @@ function record(o) {
 }
 function owner() {
   if (mailbox.value) return messages()
+  if (archive.value) return historyPage()
   const { entries, orders } = page.value
   return [
     button('Refresh', reload),
@@ -634,7 +747,15 @@ function receipt() {
       note(
         'Payment received after stock was released. Contact the merchant for fulfillment.',
       ),
-    ['failed', 'released'].includes(s.status) &&
+    s.overpaid &&
+      note(
+        'More than one payment received. Contact the merchant about the extra payment.',
+      ),
+    s.status === 'failed' &&
+      note(
+        'Ask the merchant to replace the failed invoice. Check payment here for a replacement before paying.',
+      ),
+    s.status === 'released' &&
       note(
         'The invoice failed. Check your wallet before making a new purchase.',
       ),
