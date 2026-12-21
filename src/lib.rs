@@ -113,6 +113,7 @@ fn owner_view(mut v: V) -> V {
         "wrapped",
         "socket",
         "catalogEvents",
+        "refresh",
         "autoReplies",
         "schedule",
         "access",
@@ -624,6 +625,125 @@ fn send_message(e: &V, m: &V) -> Res {
     })
 }
 
+const PROFILE_PREFIX: &str = "profile-";
+fn request_profile(e: &V, peer: &str) -> Res {
+    let key = field(e, "id")?;
+    let socket = field(e, "socket").map_err(|_| "Connect the relay first")?;
+    let r = &e["refresh"];
+    if r.is_object() {
+        if num(r, "expires") > now() && r["socket"] == socket {
+            return Err("A profile refresh is already pending");
+        }
+        finish_profile(e, None, "expired", r["socket"] == socket)?;
+    }
+    let subscription = format!("{PROFILE_PREFIX}{}", id());
+    let ckey = customer_key(key, peer)?;
+    tx(|t| {
+        let mut current = get(E, key, Some(t))?;
+        let mut c = get(C, &ckey, Some(t))?;
+        if c["peer"] != peer || c["parent"] != key || current["socket"] != socket {
+            return Err("Customer or connection changed");
+        }
+        current["refresh"] =
+            json!({"subscription":subscription,"peer":peer,"socket":socket,"expires":now()+60});
+        c["profileState"] = json!("requested");
+        put(C, &c, Some(t))?;
+        put(E, &current, Some(t))
+    })?;
+    send(
+        e,
+        json!(["REQ",subscription,{"kinds":[0],"authors":[peer],"limit":1}]),
+    )?;
+    Ok(json!({"requested":true}))
+}
+
+fn finish_profile(e: &V, profile: Option<V>, state: &str, close: bool) -> Res<()> {
+    let r = &e["refresh"];
+    let key = field(e, "id")?;
+    let ckey = customer_key(key, field(r, "peer")?)?;
+    tx(|t| {
+        let mut current = get(E, key, Some(t))?;
+        if current["refresh"] != *r {
+            return Err("Refresh changed");
+        }
+        let mut c = get(C, &ckey, Some(t))?;
+        c["profileState"] = json!(state);
+        if let Some(new) = profile {
+            let previous = &c["publicProfile"];
+            let timestamp = num(&new, "created");
+            let prior = num(previous, "created");
+            if previous.is_null()
+                || timestamp > prior
+                || (timestamp == prior && text(&new, "id") < text(previous, "id"))
+            {
+                c["publicProfile"] = new;
+            } else {
+                c["profileState"] = json!("unchanged");
+            }
+        }
+        current["refresh"] = V::Null;
+        put(C, &c, Some(t))?;
+        put(E, &current, Some(t))
+    })?;
+    if close {
+        send(e, json!(["CLOSE", r["subscription"]]))?;
+    }
+    Ok(())
+}
+
+fn profile_frame(socket: &str, frame: &V) -> Res<()> {
+    let Some(e) = rows(E, json!({"provider":socket}), 0)?.pop() else {
+        return Ok(());
+    };
+    let r = &e["refresh"];
+    if e["active"] != true
+        || e["socket"] != socket
+        || r["socket"] != socket
+        || r["subscription"] != frame[1]
+    {
+        return Ok(());
+    }
+    if num(r, "expires") <= now() {
+        return finish_profile(&e, None, "expired", true);
+    }
+    match frame[0].as_str() {
+        Some("CLOSED") => finish_profile(&e, None, "rejected by relay", false),
+        Some("EOSE") => finish_profile(&e, None, "no matching profile", true),
+        Some("EVENT") => {
+            let event = &frame[2];
+            if event["kind"] != 0
+                || event["pubkey"] != r["peer"]
+                || !event["created_at"]
+                    .as_u64()
+                    .is_some_and(|ts| ts > 0 && ts <= now() + 300)
+                || event["content"].as_str().is_none_or(|s| s.len() > 8192)
+                || !nip::verify_event(&nip::Event {
+                    event_json: event.to_string(),
+                })
+                .valid
+            {
+                return Err("Untrusted profile event");
+            }
+            let content: V = serde_json::from_str(text(event, "content"))
+                .map_err(|_| "Invalid public profile")?;
+            if !content.is_object() {
+                return Err("Invalid public profile");
+            }
+            // Keep only short display text, never remote images, links or
+            // private labels supplied by the relay.
+            let mut profile = json!({"id":field(event,"id")?,"created":event["created_at"]});
+            for key in ["name", "display_name", "about"] {
+                let value = text(&content, key);
+                if !value.is_empty() && value.len() <= if key == "about" { 512 } else { 120 } {
+                    profile[key] = json!(value);
+                }
+            }
+            finish_profile(&e, Some(profile), "verified signature", true)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn chat(e: &V, v: &V) -> Res {
     let stall = field(e, "id")?;
     let offset = num(v, "offset").min(1_000_000) as u32;
@@ -640,6 +760,7 @@ fn chat(e: &V, v: &V) -> Res {
         return Err("Use the customer's public key");
     }
     match text(v, "action") {
+        "refresh-profile" => request_profile(e, &peer),
         "customer" => tx(|t| {
             let mut c = customer(t, stall, &peer)?;
             if text(v, "label").len() > 100 {
@@ -792,7 +913,7 @@ fn admin(v: V) -> Res {
             row["replies"][product] = json!(message);
             Ok(())
         })?)),
-        "customer" | "customers" | "thread" | "send" | "resend" => chat(&e, &v),
+        "customer" | "customers" | "thread" | "send" | "resend" | "refresh-profile" => chat(&e, &v),
         "connect" => {
             let entry = connect(&e)?;
             Ok(owner_view(publish(&entry)?))
@@ -1472,6 +1593,15 @@ fn maintain(v: V) -> Res {
     let e = get(E, field(&v["data"], "id")?, None)?;
     if e["active"] == true && e["schedule"] == v["scheduleId"] && e["schedule"].is_string() {
         let connected = subscribe(&e, false)?;
+        let r = &connected["refresh"];
+        if r.is_object() && (num(r, "expires") <= now() || r["socket"] != connected["socket"]) {
+            finish_profile(
+                &connected,
+                None,
+                "expired",
+                r["socket"] == connected["socket"],
+            )?;
+        }
         // The invoice event cannot use owner sockets. Drain a bounded batch
         // from the user schedule, which can send on this named connection.
         for o in rows(O, json!({"parent":e["id"],"provider":"notify"}), 0)?
@@ -1490,6 +1620,9 @@ fn maintain(v: V) -> Res {
     Ok(json!({"ok":true}))
 }
 fn disconnect(e: &V) -> Res {
+    if e["refresh"].is_object() {
+        finish_profile(e, None, "disconnected", false)?;
+    }
     let saved = change(E, field(e, "id")?, |row| {
         row["subscription"] = json!("disconnected");
         row["schedule"] = V::Null;
@@ -1665,6 +1798,13 @@ fn relay(v: V) -> Res {
         return Ok(json!({}));
     }
     let frame: V = serde_json::from_str(text(&v, "text")).map_err(|_| "Invalid message")?;
+    if frame[1]
+        .as_str()
+        .is_some_and(|s| s.starts_with(PROFILE_PREFIX))
+    {
+        profile_frame(field(&v, "connectionId")?, &frame)?;
+        return Ok(json!({}));
+    }
     if frame[0] != "EVENT" {
         relay_control(field(&v, "connectionId")?, &frame)?;
         return Ok(json!({}));

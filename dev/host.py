@@ -480,6 +480,77 @@ async def run_tests(base):
                         ),
                     )
                 ).status_code == 400
+                assert not any(
+                    f[0] == "REQ" and f[2].get("kinds") == [0] for f in relay.sent
+                )
+
+                async def start_refresh():
+                    await owner("refresh-profile", peer=customer_key)
+                    op, subscription, query = relay.sent[-1]
+                    assert op == "REQ" and query == {
+                        "authors": [customer_key],
+                        "kinds": [0],
+                        "limit": 1,
+                    }
+                    return subscription
+
+                async def wait_for_profile(state):
+                    async with asyncio.timeout(10):
+                        c = (await owner("thread", peer=customer_key))["customer"]
+                        while c.get("profileState") != state:
+                            await asyncio.sleep(0.1)
+                            c = (await owner("thread", peer=customer_key))["customer"]
+                        return c
+
+                async def metadata(sub, keys, content, created=0, tamper=False):
+                    event = nip.EventBuilder(nip.Kind(0), json.dumps(content))
+                    if created:
+                        event = event.custom_created_at(
+                            nip.Timestamp.from_secs(created)
+                        )
+                    signed = json.loads(event.sign_with_keys(keys).as_json())
+                    if tamper:
+                        signed["content"] = json.dumps({"name": "Forged"})
+                    await relay.inbox.put(json.dumps(["EVENT", sub, signed]))
+
+                sub = await start_refresh()
+                await metadata(sub, nip.Keys.generate(), {"name": "Different customer"})
+                await metadata(sub, peer, {"name": "Forged signature"}, tamper=True)
+                await metadata(sub + "old", peer, {"name": "Different subscription"})
+                await metadata(
+                    sub,
+                    peer,
+                    {
+                        "name": "Verified buyer",
+                        "label": "Fake label",
+                        "picture": "https://external.invalid/pixel",
+                    },
+                )
+                c = await wait_for_profile("verified signature")
+                assert c["publicProfile"]["name"] == "Verified buyer"
+                assert c["label"] == "Buyer"
+                assert set(c["publicProfile"]) == {"id", "created", "name"}
+                assert relay.sent[-1] == ["CLOSE", sub]
+                old_sub = sub
+                sub = await start_refresh()
+                assert sub != old_sub
+                await metadata(old_sub, peer, {"name": "Expired subscription"})
+                await metadata(sub, peer, {"name": "Older profile"}, created=1000)
+                c = await wait_for_profile("unchanged")
+                assert c["publicProfile"]["name"] == "Verified buyer"
+                assert relay.sent[-1] == ["CLOSE", sub]
+                sub = await start_refresh()
+                await relay.inbox.put(json.dumps(["EOSE", sub]))
+                c = await wait_for_profile("no matching profile")
+                assert relay.sent[-1] == ["CLOSE", sub]
+                assert (
+                    c["publicProfile"]["name"] == "Verified buyer"
+                    and c["label"] == "Buyer"
+                )
+                print(
+                    "Verified opt-in profile signatures, exact peer and subscription, freshness and private labels",
+                    flush=True,
+                )
                 profile = dict(
                     name="Fixture merchant",
                     website="https://merchant.example",
@@ -535,6 +606,7 @@ async def run_tests(base):
                 assert public["profile"] == profile
                 assert "Thanks for buying coffee" not in json.dumps(public)
                 assert "Is collection available?" not in json.dumps(public)
+                assert "Verified buyer" not in json.dumps(public)
                 print(
                     "Verified private customer inbox, acknowledgments, product replies and signed profile removal",
                     flush=True,

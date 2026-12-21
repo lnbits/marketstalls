@@ -240,6 +240,25 @@ function messages() {
     customer && [
       h('h3', customer.label || 'Conversation'),
       note(peer),
+      customer.publicProfile && [
+        note('Signed public profile'),
+        h(
+          'strong',
+          customer.publicProfile.display_name ||
+            customer.publicProfile.name ||
+            'Unnamed',
+        ),
+        note(customer.publicProfile.about),
+      ],
+      customer.profileState && note('Last lookup · ' + customer.profileState),
+      h('details', [
+        h('summary', 'Look up public profile'),
+        note(
+          'Request this customer’s public key from the connected relay. A signature confirms the key that published the text. Your private label stays separate.',
+        ),
+        button('Refresh public profile', () => post('refresh-profile', {})),
+        note('Choose Refresh messages to check for a reply.'),
+      ]),
       note(
         'NIP-04 messages are encrypted in transit. The server stores readable copies. Use test data.',
       ),

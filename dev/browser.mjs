@@ -68,6 +68,8 @@ async function management(frame) {
     .getByRole('button', { name: /Open conversation/ })
     .first()
     .click()
+  await frame.getByRole('heading', { name: 'Buyer', exact: true }).waitFor()
+  await frame.getByText('Verified buyer', { exact: true }).waitFor()
   await frame.getByText('Is collection available?', { exact: true }).waitFor()
   await frame.getByText('Thanks for buying coffee', { exact: true }).waitFor()
   await frame.getByRole('button', { name: 'Back to stalls' }).click()
