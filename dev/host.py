@@ -690,6 +690,7 @@ async def run_tests(base):
                     url + "/manage", json=dict(action="connect", id=entry["id"])
                 )
                 assert missing.status_code == 400
+                assert "MultiRelay is missing" in missing.json()["detail"]
                 state = (await call("GET", "/dashboard"))["entries"][0]
                 assert state["subscription"] == "disconnected"
                 assert "MultiRelay is missing" in state["relayError"]

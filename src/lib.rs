@@ -1932,12 +1932,7 @@ fn relay_control(socket: &str, frame: &V) -> Res<()> {
             }
         }
         Some("CLOSED") if frame[1] == orders_subscription(&e)? => {
-            e["relayError"] = if provider::direct(&e) {
-                json!(relay_reason(&frame[2]))
-            } else {
-                json!("MultiRelay rejected the order subscription.")
-            };
-            e["subscription"] = json!("rejected");
+            provider::rejected(&mut e, &frame[2]);
         }
         Some("EOSE")
             if frame[1] == orders_subscription(&e)? && e["subscription"] == "requested" =>

@@ -155,6 +155,33 @@ pub(super) fn ready(e: &V) -> bool {
                 && e["upstreamError"].is_null()))
 }
 
+pub(super) fn rejected(e: &mut V, reason: &V) {
+    e["subscription"] = json!("rejected");
+    e["relayError"] = if direct(e) {
+        json!(relay_reason(reason))
+    } else if reason == "error: all upstream relays rejected the subscription" {
+        json!(
+            "All MultiRelay upstreams rejected the order subscription. Check that they allow NIP-04 messages without NIP-42 authentication."
+        )
+    } else {
+        json!("MultiRelay rejected the order subscription.")
+    };
+}
+
+#[test]
+fn rejected_upstreams_require_merchant_attention_without_echoing_payloads() {
+    let mut e = json!({"relayProvider":"multirelay","socket":"test","subscription":"active"});
+    rejected(
+        &mut e,
+        &json!("error: all upstream relays rejected the subscription"),
+    );
+    assert_eq!(e["subscription"], "rejected");
+    assert!(text(&e, "relayError").contains("NIP-42"));
+    assert!(!ready(&e));
+    rejected(&mut e, &json!("untrusted upstream data"));
+    assert!(!e.to_string().contains("untrusted upstream data"));
+}
+
 #[test]
 fn legacy_stalls_use_direct_and_keep_their_url_across_switches() {
     let mut e =
