@@ -59,20 +59,31 @@ async function visit(path, width, owner, exercise) {
 }
 
 async function management(frame, width) {
-  await frame.getByText('Fixture', { exact: true }).first().waitFor()
+  const tab = (name) =>
+    frame.getByRole('tab', { name: new RegExp(name, 'i') }).click()
+  const btn = (name) => frame.getByRole('button', { name, exact: true })
+  await tab('Stalls')
   const fixture = frame
-    .getByRole('heading', { name: 'Fixture', exact: true })
-    .locator('..')
-  await fixture.getByRole('button', { name: 'Customer inbox' }).click()
+    .getByRole('row')
+    .filter({ has: frame.getByText('Fixture', { exact: true }) })
+  await fixture.waitFor()
+  const select = frame.locator('.q-select').filter({ hasText: 'Stall' }).first()
+  await select.click()
   await frame
-    .getByRole('button', { name: /Open conversation/ })
-    .first()
+    .getByRole('option')
+    .filter({ hasText: /^Fixture$/ })
     .click()
-  await frame.getByRole('heading', { name: 'Buyer', exact: true }).waitFor()
+  await btn('Refresh messages').click()
+  await frame
+    .locator('.q-select')
+    .filter({ hasText: 'Select Customer' })
+    .click()
+  await frame.getByRole('option').filter({ hasText: 'Buyer' }).first().click()
+  await frame.getByText('Buyer', { exact: true }).first().waitFor()
   await frame.getByText('Verified buyer', { exact: true }).waitFor()
   await frame.getByText('Is collection available?', { exact: true }).waitFor()
   await frame.getByText('Thanks for buying coffee', { exact: true }).waitFor()
-  await frame.getByRole('button', { name: 'Back to stalls' }).click()
+  await btn('Customers').click()
   await fixture
     .getByRole('button', { name: 'Pause', exact: true })
     .first()
@@ -85,16 +96,16 @@ async function management(frame, width) {
     .getByRole('button', { name: 'Pause', exact: true })
     .first()
     .waitFor()
-  await fixture.getByText('Restore relay history', { exact: true }).click()
-  await fixture.getByRole('button', { name: 'View merchant history' }).click()
-  await frame.getByText('Reported order update', { exact: true }).waitFor()
-  await frame.getByText('Restored', { exact: false }).first().waitFor()
-  await frame.getByRole('button', { name: 'Back to stalls' }).click()
-  const linked = fixture
-    .locator('details')
-    .filter({ hasText: 'Add stall for this merchant' })
+  await frame.getByText('Restore Stall', { exact: true }).click()
+  await frame.getByText('View merchant history', { exact: true }).click()
+  await frame
+    .getByText('Reported order update', { exact: true })
     .first()
-  await linked.locator('summary').first().click()
+    .waitFor()
+  await frame.getByText('Restored', { exact: false }).first().waitFor()
+  await frame.getByText('Back to stalls', { exact: true }).click()
+  await frame.getByText('New Stall', { exact: true }).click()
+  const linked = frame.locator('.editor-card')
   await linked.locator('input[name=title]').fill('Shared ' + width)
   assert.deepEqual(
     await linked
@@ -103,24 +114,20 @@ async function management(frame, width) {
     [],
   )
   await linked.getByRole('button', { name: 'Create linked stall' }).click()
-  await frame.locator('button:disabled').first().waitFor({ state: 'hidden' })
-  assert.equal(
-    await frame.getByRole('alert').count(),
-    0,
-    await frame
-      .getByRole('alert')
-      .allTextContents()
-      .then((messages) => messages.join(' ')),
-  )
+  await linked.waitFor({ state: 'hidden' })
+  assert.equal(await frame.getByRole('alert').count(), 0)
   await frame
-    .getByRole('heading', { name: 'Shared ' + width, exact: true })
+    .getByText('Shared ' + width, { exact: true })
+    .first()
     .waitFor()
+  await tab('Orders')
   const expired = frame.getByText('Expired ' + width, { exact: true })
   if (!(await expired.count())) {
     await frame.getByRole('button', { name: 'Next', exact: true }).click()
     await expired.waitFor()
   }
-  const order = expired.locator('..')
+  await expired.locator('xpath=ancestor::tr').locator('button').first().click()
+  const order = frame.locator('.editor-card')
   await order.getByRole('button', { name: 'Check settlement' }).click()
   await order.getByText('Last check · failed', { exact: true }).waitFor()
   await order.getByText('Replace failed invoice', { exact: true }).click()
@@ -135,10 +142,15 @@ async function customer(frame, width, page) {
   await frame.getByLabel('Quantity for Fixture').fill('1')
   await frame.getByLabel('Quantity for Coffee').fill('1')
   await frame.getByText('Subtotal · 32 SAT').waitFor()
-  const shipping = frame.getByLabel('Shipping zone', { exact: true })
-  await shipping.selectOption({ index: 1 })
+  await frame.getByText('Checkout', { exact: true }).click()
+  const shipping = frame
+    .locator('.q-select')
+    .filter({ hasText: 'Shipping zone' })
+  await shipping.click()
+  await frame.getByRole('option').nth(1).click()
   await frame.getByText('Total · 43 SAT', { exact: true }).waitFor()
-  await shipping.selectOption({ index: 0 })
+  await shipping.click()
+  await frame.getByRole('option').first().click()
   await frame.getByText('Total · 37 SAT', { exact: true }).waitFor()
   await frame.getByLabel('Name', { exact: true }).fill('Customer')
   await frame.getByLabel('Shipping address').fill('Test address')
@@ -163,6 +175,7 @@ async function fiat(frame) {
   await frame.getByLabel('Quantity for Soda').fill('1')
   await frame.getByText('Subtotal · 0.3 USD', { exact: true }).waitFor()
   await frame.getByText('Total · 0.59 USD', { exact: true }).waitFor()
+  await frame.getByText('Checkout', { exact: true }).click()
   await frame.getByLabel('Name', { exact: true }).fill('USD buyer')
   await frame.getByLabel('Shipping address').fill('US')
   await frame.getByRole('button', { name: 'Create invoice' }).click()
