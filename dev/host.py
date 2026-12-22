@@ -301,7 +301,7 @@ async def run_tests(base):
                     "type": 0,
                     "items": items,
                     "shipping_id": zone,
-                    "address": "test address",
+                    "address": None,  # market.nostr.com sends null for pickup
                 }
                 payload = await signer.nip04_encrypt(target, json.dumps(req))
                 kind = 4

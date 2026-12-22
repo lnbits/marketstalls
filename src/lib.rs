@@ -1088,6 +1088,31 @@ fn quote(e: &V, items: &V, zone: &str) -> Res<(u64, Vec<V>)> {
     }
     Ok((total, lines))
 }
+// NIP-15 allows a buyer to omit the address (for example, local pickup).
+// Keep the storefront's existing requirement and reject malformed values.
+fn shipping_address(v: &V, nostr: bool) -> Res<&str> {
+    if nostr
+        && (v["address"].is_null() || v["address"].as_str().is_some_and(|s| s.trim().is_empty()))
+    {
+        return Ok("");
+    }
+    field(v, "address")
+}
+
+#[test]
+fn optional_nostr_address() {
+    for v in [json!({}), json!({"address":null}), json!({"address":"  "})] {
+        assert_eq!(shipping_address(&v, true), Ok(""));
+        assert!(shipping_address(&v, false).is_err());
+    }
+    assert_eq!(
+        shipping_address(&json!({"address":" Main St "}), true),
+        Ok("Main St")
+    );
+    assert!(shipping_address(&json!({"address":42}), true).is_err());
+    assert!(shipping_address(&json!({"address":"a".repeat(2001)}), true).is_err());
+}
+
 fn checkout(e: &V, v: &V, mut details: V) -> Res {
     let zone = text(v, "shipping_id");
     if e["withdrawn"] == true {
@@ -1099,7 +1124,7 @@ fn checkout(e: &V, v: &V, mut details: V) -> Res {
         return Err("Price changed, refresh before ordering");
     }
     if !zone.is_empty() {
-        details["address"] = json!(field(v, "address")?)
+        details["address"] = json!(shipping_address(v, details["peer"].is_string())?)
     }
     details["shipping_id"] = json!(zone);
     details["items"] = json!(lines);
