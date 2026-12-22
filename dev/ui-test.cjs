@@ -22,7 +22,10 @@ async function check(route) {
     title: 'Fixture',
     active: true,
     amount: 10,
-    tags: ['test'],
+    products: [],
+    shipping: [],
+    currency: 'SAT',
+    pubkey: 'pubkey',
     tasks: [],
     reviews: [],
     average: 0,
@@ -51,7 +54,7 @@ async function check(route) {
   }
   const context = vm.createContext({
     window: { portBridge: bridge },
-    Quasar: {},
+    Quasar: new Proxy({}, { get: (_, key) => String(key) }),
     QrcodeVue: { default: {} },
     location: { href: 'https://example.org/' },
     URL,
@@ -72,10 +75,28 @@ async function check(route) {
   function visit(node) {
     if (Array.isArray(node)) node.forEach(visit)
     else if (typeof node === 'string') text.push(node)
-    else if (node?.children) visit(node.children)
+    else if (node?.children || node?.props) {
+      if (node.props?.label) text.push(node.props.label)
+      if (node.children?.default) visit(node.children.default())
+      else visit(node.children)
+    }
   }
   visit(render())
-  assert.ok(text.includes(receipt ? 'Confirmed' : 'Fixture'), text.join(' '))
+  if (owner) {
+    for (const name of [
+      'Orders',
+      'Merchant',
+      'Shipping',
+      'Stalls',
+      'Products',
+      'Messages',
+      'Publish',
+      'Load Orders',
+    ])
+      assert.ok(text.includes(name), text.join(' '))
+    assert.ok(!text.some((t) => t.includes('pubkey')))
+  } else
+    assert.ok(text.includes(receipt ? 'Confirmed' : 'Fixture'), text.join(' '))
 }
 ;(async () => {
   for (const r of config.ui_routes) await check(r)
