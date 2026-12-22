@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: lnbits/lnbits
-          ref: 685f9cb5049a5a941c8cc9ecfe521eaa13c6efab
+          ref: 07ad0339a39fd14c33586b7888e11fd796efae48
           path: .ci/core
           persist-credentials: false
       - uses: actions/setup-node@v6
