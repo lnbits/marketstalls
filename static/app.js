@@ -1,15 +1,9 @@
 'use strict'
 const { h, ref, createApp } = Vue
 const { request, call, followTheme } = window.portBridge
-const { app, title, fields, customer, notice } = {
-  app: 'marketstalls',
-  title: 'Market Stalls',
-  fields:
-    'title description wallet:wallet price:number:100 stock:number:10 relay:url currency:text:SAT importKey:password',
-  customer: 'name',
-  notice:
-    'For testing, use an isolated FakeWallet and a test relay. Published catalogs are public.',
-}
+const app = 'marketstalls',
+  notice =
+    'For testing, use an isolated FakeWallet and a test relay. Published catalogs are public.'
 const origin = new URL(location.href).origin
 const page = ref({}),
   busy = ref(false),
@@ -19,8 +13,6 @@ const view = ref('loading'),
   offset = ref(0)
 let key, timer
 const url = (id) => origin + '/ext/' + app + '/p/' + id
-const api = (route) => origin + '/api/v1/ext/' + app + route
-const card = (...children) => h('section', children)
 const note = (text) => h('p', text)
 const detail = (x) => h('pre', JSON.stringify(x, null, 2))
 const qr = (value) =>
@@ -39,146 +31,981 @@ async function run(fn) {
     busy.value = false
   }
 }
-const button = (label, fn) =>
-  h(
-    'button',
-    { type: 'button', disabled: busy.value, onClick: () => run(fn) },
+const tab = ref('Orders'),
+  selected = ref(''),
+  modal = Vue.shallowRef(null),
+  search = ref(''),
+  paid = ref('All'),
+  shipped = ref('All'),
+  customerFilter = ref('All')
+const tabs = {
+  Orders: 'receipt_long',
+  Merchant: 'person',
+  Shipping: 'local_shipping',
+  Stalls: 'store',
+  Products: 'inventory_2',
+}
+const current = () =>
+  page.value.entries.find((e) => e.id === selected.value) ||
+  page.value.entries[0]
+const div = (cls, ...content) => h('div', { class: cls }, content)
+const heading = (text) => div('text-h6', text)
+const row = (...items) => div('row items-center q-gutter-sm', ...items)
+const section = (...items) => h(Quasar.QCardSection, {}, () => items)
+const panel = (...items) => h(Quasar.QCard, {}, () => items)
+const card = (...items) => panel(section(...items))
+const button = (label, fn, props = {}) =>
+  h(Quasar.QBtn, {
     label,
+    color: 'primary',
+    unelevated: true,
+    disable: busy.value,
+    onClick: () => run(fn),
+    ...props,
+  })
+const icon = (name, label, fn, color = 'primary') =>
+  button(undefined, fn, {
+    icon: name,
+    'aria-label': label,
+    title: label,
+    round: true,
+    flat: true,
+    dense: true,
+    color,
+  })
+const badge = (label, color = 'grey') => h(Quasar.QBadge, { label, color })
+const line = () => h(Quasar.QSeparator)
+function open(title, body) {
+  error.value = ''
+  modal.value = { title, body }
+}
+function close() {
+  modal.value = null
+  error.value = ''
+}
+const alertBox = () =>
+  error.value &&
+  h('aside', { role: 'alert', class: 'text-negative q-pa-sm' }, error.value)
+function dialog() {
+  const d = modal.value
+  return (
+    d &&
+    h(
+      Quasar.QDialog,
+      {
+        modelValue: true,
+        position: 'top',
+        persistent: busy.value,
+        'onUpdate:modelValue': close,
+      },
+      () =>
+        h(Quasar.QCard, { class: 'editor-card q-pa-lg' }, () => [
+          div(
+            'row justify-between items-center q-mb-md',
+            heading(d.title),
+            icon('close', 'Close', close, 'grey'),
+          ),
+          alertBox(),
+          d.body(),
+        ]),
+    )
   )
+}
+function choose(label, options, value, update) {
+  return h(Quasar.QSelect, {
+    class: 'col',
+    label,
+    options,
+    modelValue: value,
+    'onUpdate:modelValue': update,
+    disable: busy.value,
+  })
+}
+function table(headers, rows) {
+  return h(
+    Quasar.QMarkupTable,
+    { flat: true, dense: true, wrapCells: true },
+    () => [
+      h(
+        'thead',
+        h(
+          'tr',
+          headers.map((t) => h('th', { class: 'text-left' }, t)),
+        ),
+      ),
+      h(
+        'tbody',
+        rows.length
+          ? rows.map((cells) =>
+              h(
+                'tr',
+                cells.map((c) => h('td', { class: 'text-left' }, [c])),
+              ),
+            )
+          : [
+              h(
+                'tr',
+                h('td', { colspan: headers.length }, 'No data available'),
+              ),
+            ],
+      ),
+    ],
+  )
+}
 const labels = {
-  importKey: 'Optional disposable merchant key (hex or nsec)',
-  signedEvent: 'Signed NIP-04 order event JSON',
-  price: 'Unit price',
-  stock: 'Available quantity',
+  title: 'Name',
+  price: 'Price',
+  stock: 'Quantity',
   relay: 'Relay (wss://)',
-  currency: 'Currency (SAT or fiat code)',
+  currency: 'Unit',
+  wallet: 'Wallet',
+  importKey: 'Private Key (hex or nsec)',
+  signedEvent: 'Signed NIP-04 order event JSON',
   extra: 'Per-unit shipping',
   image: 'Image URL',
   categories: 'Categories, comma separated',
   countries: 'Countries, comma separated',
-  cost: 'Base shipping cost',
+  cost: 'Cost of shipping',
   shipping_id: 'Shipping zone',
   address: 'Shipping address',
-  tracking: 'Tracking or fulfillment message',
+  tracking: 'Shipping Message',
   hash: 'Incoming payment hash',
   peer: 'Customer public key (hex)',
   label: 'Private customer label',
-  text: 'Message sent after payment',
-  display_name: 'Display name',
-  nip05: 'NIP-05 address',
-  lud16: 'Lightning address',
+  text: 'Send a direct message when paid',
+  display_name: 'Display Name',
+  picture: 'Profile Picture URL',
+  banner: 'Banner Image URL',
+  nip05: 'NIP-05 Identifier',
+  lud16: 'Lightning Address (lud16)',
   confirm: 'Type REMOVE to confirm',
 }
-function form(spec, submit, handler, initial = {}) {
-  const inputs = spec
-    .split(' ')
-    .filter(Boolean)
-    .map((item) => {
-      const [name, kind = 'text', fallback = ''] = item.split(':')
+// Keep edit buffers local to the mounted dialog. Never put imported secrets in page state.
+const Editor = {
+  props: ['fields', 'submit', 'save', 'initial'],
+  setup(props) {
+    const values = Vue.reactive({})
+    const inputs = props.fields.split(' ').map((item) => {
+      const [name, type = 'text', fallback = ''] = item.split(':')
       const options =
-        kind === 'wallet'
-          ? page.value.wallets.map((w) => [w.id, w.name + ' · ' + w.type])
+        type === 'wallet'
+          ? page.value.wallets
+              .filter((w) => w.type === 'lightning')
+              .map((w) => [w.id, w.name])
           : name === 'shipping_id'
             ? page.value.shipping.map((z) => [
                 z.id,
                 z.name + ' · ' + z.cost + ' ' + page.value.currency,
               ])
-            : name === 'stage'
-              ? ['todo', 'doing', 'done'].map((t) => [t, t])
-              : name === 'tag'
-                ? (page.value.tags || []).map((t) => [t, t])
-                : null
-      const props = {
-        name,
-        type: kind,
-        autocomplete: 'off',
-        required:
-          kind !== 'checkbox' &&
-          ![
-            'importKey',
-            'label',
-            'text',
-            'display_name',
-            'about',
-            'picture',
-            'banner',
-            'website',
-            'nip05',
-            'lud16',
-            'image',
-            'categories',
-            'countries',
-            'contact',
-            'tracking',
-            'words',
-            'description',
-            'comment',
-            'password',
-            'notes',
-            'assignee',
-            'email',
-            'location',
-            'starts',
-          ].includes(name),
-        value: initial[name] ?? fallback,
-      }
-      if (kind === 'checkbox') props.checked = initial[name] === true
-      if (kind === 'number') props.min = 0
-      if (['price', 'extra', 'cost'].includes(name)) props.step = '0.001'
-      const input = options
-        ? h(
-            'select',
-            {
-              name,
-              'aria-label': labels[name] || name,
-              required: true,
-              onChange:
-                name === 'shipping_id'
-                  ? (event) => {
-                      selectedZone.value = event.target.value
-                    }
-                  : undefined,
-            },
-            options.map(([id, text]) =>
-              h('option', { value: id, selected: initial[name] === id }, text),
-            ),
-          )
-        : h('input', props)
-      return h('label', [
-        labels[name] || name[0].toUpperCase() + name.slice(1),
-        input,
-      ])
-    })
-  return h(
-    'div',
-    {
-      class: 'editor',
-      onClick: (event) => {
-        if (event.target.tagName !== 'BUTTON') return
-        event.preventDefault()
-        const node = event.currentTarget,
-          values = {}
-        for (const field of node.querySelectorAll('input,select')) {
-          if (!field.reportValidity()) return
-          if (field.name)
-            values[field.name] =
-              field.type === 'checkbox'
-                ? field.checked
-                : field.type === 'number'
-                  ? field.valueAsNumber
-                  : field.value
+            : null
+      values[name] = props.initial[name] ?? options?.[0]?.[0] ?? fallback
+      return () => {
+        const label = labels[name] || name[0].toUpperCase() + name.slice(1)
+        const attrs = {
+          name,
+          label,
+          modelValue: values[name],
+          disable: busy.value,
+          'onUpdate:modelValue': (v) => {
+            values[name] = v
+            if (name === 'shipping_id') selectedZone.value = v
+          },
         }
-        run(async () => {
-          try {
-            await handler(values)
-          } finally {
-            for (const secret of node.querySelectorAll('input[type=password]'))
-              secret.value = ''
-          }
+        if (options)
+          return h(Quasar.QSelect, {
+            ...attrs,
+            options: options.map(([value, label]) => ({ value, label })),
+            mapOptions: true,
+            emitValue: true,
+            filled: true,
+            dense: true,
+          })
+        return h(Quasar.QInput, {
+          ...attrs,
+          type: ['description', 'about', 'signedEvent'].includes(name)
+            ? 'textarea'
+            : type,
+          autogrow: ['description', 'about', 'signedEvent'].includes(name),
+          filled: true,
+          dense: true,
+          autocomplete: 'off',
+          required:
+            'title wallet price stock relay currency name cost address hash peer message confirm importKey signedEvent extra'
+              .split(' ')
+              .includes(name),
+          ...(type === 'number'
+            ? { min: 0, step: name === 'stock' ? 1 : 0.001 }
+            : {}),
         })
+      }
+    })
+    async function submit() {
+      const data = { ...values }
+      for (const field of props.fields.split(' ')) {
+        const [name, kind] = field.split(':')
+        if (kind === 'number') data[name] = Number(data[name])
+      }
+      if ('importKey' in values) values.importKey = ''
+      await props.save(data)
+    }
+    return () =>
+      h('div', { class: 'q-gutter-y-md' }, [
+        ...inputs.map((input) => input()),
+        div(
+          'row justify-between',
+          button(props.submit, () => {}, {
+            onClick: (event) => {
+              for (const field of event.currentTarget.parentElement.parentElement.querySelectorAll(
+                'input,textarea',
+              ))
+                if (!field.reportValidity()) return
+              run(submit)
+            },
+          }),
+          modal.value && button('Cancel', close, { flat: true, color: 'grey' }),
+        ),
+      ])
+  },
+}
+function form(fields, submit, save, initial = {}) {
+  return h(Editor, { key: submit, fields, submit, save, initial })
+}
+function edit(title, fields, submit, handler, initial = {}, hint = '') {
+  open(title, () => [
+    hint && note(hint),
+    form(
+      fields,
+      submit,
+      async (data) => {
+        await handler(data)
+        close()
       },
+      initial,
+    ),
+  ])
+}
+function change(e, name, data = {}) {
+  return action({ action: name, id: e.id, ...data })
+}
+function createStall(mode, e) {
+  const linked = mode === 'New Stall'
+  const fields =
+    'title description wallet:wallet currency:text:SAT relay:url price:number:100 stock:number:10'
+  const imports = mode === 'Import Key'
+  edit(
+    mode,
+    (imports ? 'importKey:password ' : '') + fields,
+    linked ? 'Create linked stall' : 'Create Merchant',
+    async (data) => {
+      await action({
+        ...data,
+        action: 'create',
+        origin,
+        ...(linked ? { merchant: e.merchant || e.id } : {}),
+      })
+      tab.value = 'Stalls'
     },
-    [...inputs, h('button', { type: 'button', disabled: busy.value }, submit)],
+    linked ? { wallet: e.wallet, relay: e.relay } : {},
+    (linked
+      ? 'Share this merchant’s identity and profile. '
+      : imports
+        ? 'Use a disposable key. Disable request-body logging before import. '
+        : 'LNbits will generate a new key and store it online. ') +
+      'Your first product uses the stall name and description. Set its price and quantity below.',
+  )
+}
+function welcome() {
+  return panel(
+    section(
+      div('text-h4', 'Welcome to Nostr Market!'),
+      'In Nostr Market, merchant and customer communicate via NOSTR relays. Use an isolated FakeWallet and a test relay. Published catalogs are public.',
+    ),
+    section(
+      div('text-h4', 'Terms'),
+      h(
+        'ul',
+        [
+          ['merchant', 'seller of products with a NOSTR key pair'],
+          ['customer', 'buyer of products'],
+          ['product', 'item for sale by the merchant'],
+          [
+            'stall',
+            'list of products controlled by a merchant who can have multiple stalls',
+          ],
+          [
+            'marketplace',
+            'client software for searching stalls and purchasing products',
+          ],
+        ].map(([term, text]) => h('li', [h('b', term), ' - ' + text])),
+      ),
+    ),
+    section(
+      div(
+        'row justify-between q-gutter-y-sm',
+        button('Import Key', () => createStall('Import Key')),
+        button('Generate New Key', () => createStall('Generate New Key'), {
+          color: 'green',
+        }),
+      ),
+    ),
+  )
+}
+function share(e) {
+  open('Marketplace', () => [note(url(e.id)), qr(url(e.id))])
+}
+function merchant(e) {
+  const p = e.profile || {}
+  return div(
+    'row q-col-gutter-md',
+    div(
+      'col-12 col-md-8',
+      panel(
+        section(
+          div('text-subtitle1 q-mb-md', 'Merchant Profile'),
+          row(
+            button(
+              'Keys',
+              () =>
+                open('Nostr Keys', () => [
+                  note('Public Key (hex)'),
+                  h('code', e.pubkey),
+                  note('Private keys stay in owner storage.'),
+                ]),
+              { icon: 'key', outline: true },
+            ),
+            e.active &&
+              button(
+                'Edit Profile',
+                () =>
+                  edit(
+                    'Edit Profile',
+                    'name display_name about picture:url banner:url website:url nip05 lud16',
+                    'Save profile',
+                    (data) => change(e, 'profile', data),
+                    p,
+                    'Changes apply to every stall sharing this identity.',
+                  ),
+                { icon: 'edit' },
+              ),
+            button(
+              e.active ? 'Orders On' : 'Orders Off',
+              () => change(e, 'toggle'),
+              {
+                color: e.active ? 'green' : 'grey',
+                icon: 'power_settings_new',
+              },
+            ),
+            button('Marketplace', () => share(e), {
+              icon: 'store',
+              outline: true,
+            }),
+          ),
+        ),
+        div('q-mx-md bg-grey-3 rounded-borders banner'),
+        div(
+          'row q-mx-lg profile',
+          h(Quasar.QAvatar, { size: '100px', color: 'dark' }, () =>
+            h(Quasar.QIcon, { name: 'person', size: '48px', color: 'white' }),
+          ),
+          div(
+            'col q-pl-md q-pt-xl',
+            heading(p.display_name || p.name || 'Unnamed merchant'),
+            note(p.about),
+            note(p.website),
+            note(p.nip05),
+            note(p.lud16),
+          ),
+        ),
+        section(note(e.pubkey), note(e.relay)),
+      ),
+    ),
+    div(
+      'col-12 col-md-4 q-gutter-y-md',
+      button('Import Key', () => createStall('Import Key'), { outline: true }),
+      button('Generate New Key', () => createStall('Generate New Key'), {
+        color: 'green',
+      }),
+    ),
+  )
+}
+function restore(e) {
+  open('Restore relay history', () => [
+    note(
+      'Import signed snapshots and encrypted orders without publishing, invoicing or reserving stock. Disconnect to stop.',
+    ),
+    note(e.restoreState),
+    e.restorePartial &&
+      note('Partial history. Review missing orders with the customer.'),
+    row(
+      button('Start history sync', async () => {
+        await change(e, 'restore-history')
+        close()
+      }),
+      button('View merchant history', async () => {
+        await openHistory(e)
+        open('Merchant history', historyPage)
+      }),
+    ),
+    line(),
+    heading('Restore an old order'),
+    note('Read-only. Payment unverified. No stock reserved.'),
+    form('signedEvent', 'Restore order', async (data) => {
+      await change(e, 'restore-order', data)
+      close()
+    }),
+  ])
+}
+function connection(e) {
+  const enabled = e?.active
+  const publish = () =>
+    open('Publish NIP-15', () => [
+      note(
+        'The stall and products will be public on ' +
+          e.relay +
+          '. The relay may retain copies.',
+      ),
+      button(
+        e.withdrawn ? 'Republish and reopen' : 'Connect and publish',
+        async () => {
+          await change(e, 'connect')
+          close()
+        },
+      ),
+    ])
+  return card(
+    div(
+      'row items-center justify-between q-gutter-y-sm',
+      button(
+        'Connect',
+        () =>
+          open('Nostr connection', () => [
+            note(e.relay),
+            note('Subscription · ' + (e.subscription || 'disconnected')),
+            note('Connecting publishes this catalog.'),
+            row(
+              button('Connect and publish', publish),
+              button('Disconnect', async () => {
+                await change(e, 'disconnect')
+                close()
+              }),
+            ),
+          ]),
+        {
+          icon: 'sync',
+          iconRight: 'arrow_drop_down',
+          disable: !enabled || busy.value,
+          color: e?.subscription === 'active' ? 'green' : 'red',
+        },
+      ),
+      button(
+        'Publish',
+        () =>
+          open('Publishing', () => [
+            note(
+              e.title +
+                ' · ' +
+                (e.withdrawn ? 'withdrawn' : e.catalogState || 'unpublished'),
+            ),
+            row(
+              button('Publish NIP-15', publish),
+              button('Restore relay history', () => restore(e)),
+              button(
+                'Withdraw catalog',
+                () =>
+                  edit(
+                    'Withdraw catalog',
+                    'confirm',
+                    'Request removal',
+                    (data) =>
+                      change(e, 'withdraw', { ...data, pubkey: e.pubkey }),
+                    {},
+                    'Close checkout and request removal. Relays may keep copies. Shared profiles are retained.',
+                  ),
+                { color: 'negative', flat: true },
+              ),
+            ),
+          ]),
+        {
+          icon: 'publish',
+          iconRight: 'arrow_drop_down',
+          disable: !enabled || busy.value,
+        },
+      ),
+    ),
+    e &&
+      div(
+        'text-caption q-mt-sm',
+        e.title +
+          ' · ' +
+          (e.subscription || 'disconnected') +
+          ' · ' +
+          (e.withdrawn ? 'withdrawn' : e.catalogState || 'unpublished'),
+        icon('refresh', 'Refresh', reload),
+      ),
+  )
+}
+function toolbar(e, label, add) {
+  return div(
+    'row justify-end items-center q-gutter-sm q-mb-md',
+    h(
+      Quasar.QInput,
+      {
+        dense: true,
+        placeholder: 'Search by name…',
+        class: 'search',
+        modelValue: search.value,
+        'onUpdate:modelValue': (v) => (search.value = v),
+      },
+      { prepend: () => h(Quasar.QIcon, { name: 'search' }) },
+    ),
+    label !== 'Shipping Zone' &&
+      button('Restore ' + label, () => restore(e), {
+        icon: 'restore',
+        outline: true,
+        disable: !e.active || busy.value,
+      }),
+    button('New ' + label, add, {
+      icon: 'add',
+      disable: !e.active || busy.value,
+    }),
+  )
+}
+const matches = (...fields) =>
+  fields.join(' ').toLowerCase().includes(search.value.trim().toLowerCase())
+function confirmAction(title, text, handler) {
+  open(title, () => [
+    note(text),
+    row(
+      button(
+        title,
+        async () => {
+          await handler()
+          close()
+        },
+        { color: 'negative' },
+      ),
+      button('Cancel', close, { flat: true }),
+    ),
+  ])
+}
+function stalls(e) {
+  return [
+    toolbar(e, 'Stall', () => createStall('New Stall', e)),
+    table(
+      ['Name', 'Currency', 'Description', 'Shipping Zones', 'Actions'],
+      page.value.entries
+        .filter((s) => matches(s.title, s.currency))
+        .map((s) => [
+          s.title,
+          s.currency,
+          s.description,
+          s.shipping.map((z) => z.name).join(', '),
+          row(
+            s.active &&
+              icon('edit', 'Edit stall', () =>
+                edit(
+                  'Edit stall',
+                  'title description',
+                  'Update Stall',
+                  (data) => change(s, 'edit', data),
+                  s,
+                ),
+              ),
+            icon('inventory_2', 'View products', () => {
+              selectStall(s)
+              switchTab('Products')
+            }),
+            icon('qr_code', 'Share catalog', () => share(s)),
+            icon(
+              s.active ? 'pause' : 'play_arrow',
+              s.active ? 'Pause' : 'Resume',
+              () => change(s, 'toggle'),
+              s.active ? 'negative' : 'positive',
+            ),
+          ),
+        ]),
+    ),
+  ]
+}
+function zones(e) {
+  function zone(z) {
+    edit(
+      z ? 'Edit shipping zone' : 'New Shipping Zone',
+      'name countries cost:number:0',
+      z ? 'Save shipping zone' : 'Add zone',
+      (data) =>
+        change(e, 'zone', z ? { ...data, zone: z.id, previous: z } : data),
+      z ? { ...z, countries: z.countries.join(', ') } : {},
+      e.title + ' · ' + e.currency,
+    )
+  }
+  return [
+    toolbar(e, 'Shipping Zone', () => zone()),
+    table(
+      ['Name', 'Countries', 'Cost', 'Currency', 'Actions'],
+      e.shipping
+        .filter((z) => matches(z.name, ...z.countries))
+        .map((z) => [
+          z.name,
+          z.countries.join(', '),
+          z.cost,
+          e.currency,
+          e.active &&
+            row(
+              icon('edit', 'Edit zone', () => zone(z)),
+              icon(
+                'delete',
+                'Remove zone',
+                () =>
+                  confirmAction('Remove zone', z.name, () =>
+                    change(e, 'remove-zone', { zone: z.id }),
+                  ),
+                'negative',
+              ),
+            ),
+        ]),
+    ),
+  ]
+}
+function products(e) {
+  function product(p) {
+    edit(
+      p ? 'Edit product' : 'New Product',
+      'title description price:number stock:number extra:number:0 categories image:url',
+      p ? 'Update Product' : 'Add product',
+      (data) =>
+        change(
+          e,
+          'product',
+          p ? { ...data, product: p.id, expectedStock: p.quantity } : data,
+        ),
+      p
+        ? {
+            ...p,
+            title: p.name,
+            stock: p.quantity,
+            image: p.images[0],
+            categories: p.categories.join(', '),
+          }
+        : {},
+      e.title +
+        ' · ' +
+        e.currency +
+        ' · HTTPS images appear in external Nostr clients.',
+    )
+  }
+  function costs(p) {
+    open('Custom shipping cost', () =>
+      e.shipping.map((z) =>
+        section(
+          heading(z.name),
+          form(
+            'extra:number:0',
+            'Set zone price',
+            async (data) => {
+              await change(e, 'surcharge', {
+                ...data,
+                zone: z.id,
+                product: p.id,
+              })
+              close()
+            },
+            { extra: p.shippingCosts?.[z.id] ?? p.extra },
+          ),
+          p.shippingCosts?.[z.id] !== undefined &&
+            button(
+              'Use default shipping',
+              async () => {
+                await change(e, 'surcharge', {
+                  zone: z.id,
+                  product: p.id,
+                  inherit: true,
+                })
+                close()
+              },
+              { flat: true },
+            ),
+        ),
+      ),
+    )
+  }
+  return [
+    toolbar(e, 'Product', () => product()),
+    table(
+      ['Name', 'Stall', 'Price', 'Quantity', 'Actions'],
+      e.products
+        .filter((p) => matches(p.name, ...p.categories, e.title))
+        .map((p) => [
+          p.name,
+          e.title,
+          p.price + ' ' + e.currency,
+          p.active ? p.quantity : badge('Retired'),
+          e.active &&
+            row(
+              icon('edit', 'Edit product', () => product(p)),
+              icon('chat', 'Automatic Nostr reply', () =>
+                edit(
+                  'Automatic Nostr reply',
+                  'text',
+                  'Save reply',
+                  (data) => change(e, 'reply-text', { ...data, product: p.id }),
+                  { text: e.replies?.[p.id] || '' },
+                  'Send once per paid order. Leave blank to disable.',
+                ),
+              ),
+              e.shipping.length > 0 &&
+                icon('local_shipping', 'Custom shipping cost', () => costs(p)),
+              p.active &&
+                icon(
+                  'delete',
+                  'Retire product',
+                  () =>
+                    confirmAction('Retire product', p.name, () =>
+                      change(e, 'retire', { product: p.id }),
+                    ),
+                  'negative',
+                ),
+            ),
+        ]),
+    ),
+  ]
+}
+function orders(e) {
+  const all = page.value.orders
+  const buyer = (o) => o.details?.peer || o.details?.name || ''
+  const ternary = (label, filter) =>
+    choose(label, ['All', 'Yes', 'No'], filter.value, (v) => (filter.value = v))
+  const bool = (v) => (v ? 'Yes' : 'No')
+  const visible = all.filter(
+    (o) =>
+      (customerFilter.value === 'All' || buyer(o) === customerFilter.value) &&
+      (paid.value === 'All' ||
+        paid.value === bool(['paid', 'shipped', 'late'].includes(o.status))) &&
+      (shipped.value === 'All' ||
+        shipped.value === bool(o.status === 'shipped')),
+  )
+  return [
+    section(heading('Orders')),
+    line(),
+    section(
+      div(
+        'row items-end q-col-gutter-md q-mb-md filters',
+        choose(
+          'Customer',
+          ['All', ...new Set(all.map(buyer).filter(Boolean))],
+          customerFilter.value,
+          (v) => (customerFilter.value = v),
+        ),
+        ternary('Paid', paid),
+        ternary('Shipped', shipped),
+        button('Load Orders', reload, { outline: true, color: undefined }),
+        e?.active && icon('restore', 'Restore Orders', () => restore(e)),
+      ),
+      table(
+        [
+          '',
+          'Order ID',
+          'Total Sats',
+          'Total Fiat',
+          'Paid',
+          'Shipped',
+          'Customer',
+          'Created At',
+        ],
+        visible.map((o) => [
+          button(
+            undefined,
+            () =>
+              open('Order details', () =>
+                record(page.value.orders.find((x) => x.id === o.id) || o),
+              ),
+            {
+              icon: 'add',
+              round: true,
+              dense: true,
+              size: 'sm',
+              'aria-label': 'Open order ' + o.id,
+            },
+          ),
+          o.id.slice(0, 8),
+          o.amount,
+          o.details?.currency === 'SAT' ? '—' : o.details?.total,
+          badge(
+            o.status,
+            ['paid', 'shipped'].includes(o.status) ? 'positive' : 'grey',
+          ),
+          badge(
+            bool(o.status === 'shipped'),
+            o.status === 'shipped' ? 'positive' : 'grey',
+          ),
+          o.details?.name || buyer(o).slice(0, 10),
+          new Date(o.created * 1000).toLocaleString(),
+        ]),
+      ),
+    ),
+  ]
+}
+function switchTab(name) {
+  search.value = ''
+  tab.value = name
+}
+function selectStall(s) {
+  if (s.id === current()?.id) return
+  selected.value = s.id
+  mailbox.value = null
+  search.value = ''
+}
+function inbox(e) {
+  const box = mailbox.value
+  return panel(
+    section(
+      div(
+        'row items-center text-grey q-gutter-sm',
+        h(Quasar.QIcon, { name: 'chat', size: 'sm' }),
+        'Messages',
+        div('col'),
+        icon('refresh', 'Refresh messages', () =>
+          openMailbox(e, box?.peer, box?.offset),
+        ),
+      ),
+    ),
+    line(),
+    section(
+      box?.peer
+        ? messages()
+        : [
+            row(
+              h(Quasar.QSelect, {
+                class: 'col',
+                label: 'Select Customer',
+                disable: busy.value,
+                options: box?.customers || [],
+                optionLabel: (c) =>
+                  (c.label || c.peer) +
+                  (c.unread ? ' · ' + c.unread + ' new' : ''),
+                modelValue: null,
+                'onUpdate:modelValue': (c) => run(() => openMailbox(e, c.peer)),
+              }),
+              button('Add', () =>
+                edit(
+                  'Add customer',
+                  'peer label',
+                  'Save customer',
+                  async (data) => {
+                    await call('/manage', 'POST', {
+                      action: 'customer',
+                      id: e.id,
+                      ...data,
+                    })
+                    await openMailbox(e)
+                  },
+                ),
+              ),
+            ),
+            box?.offset > 0 &&
+              button('Previous', () => openMailbox(e, '', box.offset - 10)),
+            box?.customers?.length === 10 &&
+              button('Next', () => openMailbox(e, '', box.offset + 10)),
+            div('chat-space'),
+            h(Quasar.QInput, {
+              outlined: true,
+              dense: true,
+              disable: true,
+              label: 'Message',
+            }),
+          ],
+    ),
+  )
+}
+function owner() {
+  const { entries, orders: records } = page.value
+  const e = current()
+  const panels = {
+    Orders: orders,
+    Shipping: zones,
+    Merchant: merchant,
+    Stalls: stalls,
+    Products: products,
+  }
+  const move = async (n) => {
+    offset.value += n
+    try {
+      await reload()
+    } catch (err) {
+      offset.value -= n
+      throw err
+    }
+    selectStall(page.value.entries[0] || {})
+    customerFilter.value = 'All'
+    switchTab('Orders')
+  }
+  return div(
+    'row q-col-gutter-md',
+    div(
+      'col-12 col-md-7 col-lg-8 q-gutter-y-md',
+      !e && !offset.value
+        ? welcome()
+        : panel(
+            h(
+              Quasar.QTabs,
+              {
+                modelValue: tab.value,
+                'onUpdate:modelValue': switchTab,
+                align: 'left',
+                activeColor: 'primary',
+                indicatorColor: 'primary',
+                class: 'text-grey',
+              },
+              () =>
+                Object.entries(tabs).map(([name, icon]) =>
+                  h(Quasar.QTab, {
+                    name,
+                    icon,
+                    label: name,
+                    disable: !e && name !== 'Orders',
+                  }),
+                ),
+            ),
+            line(),
+            div('q-pa-md', panels[tab.value](e)),
+          ),
+      row(
+        offset.value > 0 && button('Previous', () => move(-10)),
+        Math.max(entries.length, records.length) === 10 &&
+          button('Next', () => move(10)),
+      ),
+    ),
+    div(
+      'col-12 col-md-5 col-lg-4 q-gutter-y-md',
+      entries.length > 1 &&
+        card(
+          h(Quasar.QSelect, {
+            label: 'Stall',
+            dense: true,
+            modelValue: e,
+            options: entries,
+            optionLabel: 'title',
+            'onUpdate:modelValue': selectStall,
+            disable: busy.value,
+          }),
+        ),
+      connection(e),
+      e?.active && inbox(e),
+      panel(
+        h(
+          Quasar.QExpansionItem,
+          { icon: 'info', label: 'Details', headerClass: 'text-grey' },
+          () =>
+            section(
+              heading('Nostr Market'),
+              note(notice),
+              note(
+                'Use Publish to sync a catalog or restore relay history. Messages are encrypted in transit and stored on the server.',
+              ),
+            ),
+        ),
+      ),
+    ),
   )
 }
 async function reload() {
@@ -199,9 +1026,24 @@ async function action(data) {
       ? { order: data.order, status: res.status }
       : null
   await reload()
+  if (data.action === 'create') {
+    selectStall(res)
+  }
 }
 
 const mailbox = ref(null)
+Vue.watch(
+  () => (view.value === 'owner' && current()?.active ? current().id : null),
+  async (id) => {
+    mailbox.value = null
+    if (!id) return
+    try {
+      await openMailbox(current())
+    } catch (e) {
+      if (current()?.id === id) error.value = e.message
+    }
+  },
+)
 async function openMailbox(stall, peer = '', offset = 0) {
   const page = await call('/manage', 'POST', {
     action: peer ? 'thread' : 'customers',
@@ -209,95 +1051,97 @@ async function openMailbox(stall, peer = '', offset = 0) {
     peer,
     offset,
   })
+  if (current()?.id !== stall.id || !current()?.active) return
   mailbox.value = { stall, peer, offset, ...page }
 }
+
 function messages() {
-  const { stall, peer, customer, customers, messages, offset } = mailbox.value
-  const post = async (action, values) => {
-    await call('/manage', 'POST', { action, id: stall.id, peer, ...values })
+  const { stall, customer, peer, messages, offset } = mailbox.value
+  async function post(action, data) {
+    await call('/manage', 'POST', { action, id: stall.id, peer, ...data })
     await openMailbox(stall, peer)
   }
-  return card(
-    h('h2', 'Customer inbox · ' + stall.title),
-    button('Back to stalls', async () => {
-      mailbox.value = null
-      await reload()
-    }),
-    peer && button('Customers', () => openMailbox(stall)),
-    button('Refresh messages', () => openMailbox(stall, peer, offset)),
-    offset > 0 &&
-      button('Previous', () => openMailbox(stall, peer, offset - 10)),
-    (customers || messages).length === 10 &&
-      button('Next', () => openMailbox(stall, peer, offset + 10)),
-    customers && [
-      h('details', [
-        h('summary', 'Add or label a customer'),
-        form('peer label', 'Save customer', (v) => post('customer', v)),
-      ]),
-      !customers.length && note('No customers yet.'),
-      ...customers.map((c) =>
-        h('article', { key: c.id }, [
-          c.label && h('strong', c.label),
-          note(c.peer),
-          button('Open conversation · ' + c.unread + ' unread', () =>
-            openMailbox(stall, c.peer),
-          ),
-        ]),
+  return [
+    row(
+      icon('arrow_back', 'Customers', () => openMailbox(stall)),
+      heading(customer.label || 'Conversation'),
+      button(
+        'Client Orders',
+        () => {
+          customerFilter.value = peer
+          switchTab('Orders')
+        },
+        { flat: true },
       ),
+    ),
+    div('text-caption', peer),
+    customer.publicProfile && [
+      h(
+        'strong',
+        customer.publicProfile.display_name || customer.publicProfile.name,
+      ),
+      note(customer.publicProfile.about),
     ],
-    customer && [
-      h('h3', customer.label || 'Conversation'),
-      note(peer),
-      customer.publicProfile && [
-        note('Signed public profile'),
-        h(
-          'strong',
-          customer.publicProfile.display_name ||
-            customer.publicProfile.name ||
-            'Unnamed',
-        ),
-        note(customer.publicProfile.about),
-      ],
-      customer.profileState && note('Last lookup · ' + customer.profileState),
-      h('details', [
-        h('summary', 'Look up public profile'),
-        note(
-          'Request this customer’s public key from the connected relay. A signature confirms the key that published the text. Your private label stays separate.',
-        ),
-        button('Refresh public profile', () => post('refresh-profile', {})),
-        note('Choose Refresh messages to check for a reply.'),
-      ]),
-      note(
-        'NIP-04 messages are encrypted in transit. The server stores readable copies. Use test data.',
+    customer.profileState && note(customer.profileState),
+    icon('edit', 'Edit label', () =>
+      edit(
+        'Customer label',
+        'label',
+        'Save customer',
+        (data) => post('customer', data),
+        { label: customer.label },
       ),
-      h('div', { key: customer.sequence }, [
-        form('message', 'Send encrypted message', (v) => post('send', v)),
-      ]),
-      ...messages.map((m) =>
-        h('article', { key: m.id }, [
-          h('strong', m.incoming ? 'Customer' : 'Merchant'),
-          note(
-            new Date(m.created * 1000).toLocaleString() + ' · ' + m.delivery,
-          ),
+    ),
+    button(
+      'Refresh public profile',
+      () =>
+        confirmAction(
+          'Request public profile',
+          'Request this public key from the connected relay. Refresh messages to check for a reply.',
+          () => post('refresh-profile', {}),
+        ),
+      { flat: true },
+    ),
+    row(
+      offset > 0 &&
+        button('Previous', () => openMailbox(stall, peer, offset - 10)),
+      messages.length === 10 &&
+        button('Next', () => openMailbox(stall, peer, offset + 10)),
+    ),
+    div(
+      'chat-box',
+      ...[...messages].reverse().map((m) =>
+        div(
+          'q-my-md',
+          h(Quasar.QChatMessage, {
+            name: m.incoming ? 'Customer' : 'Merchant',
+            text: [m.message],
+            stamp:
+              new Date(m.created * 1000).toLocaleString() + ' · ' + m.delivery,
+            sent: !m.incoming,
+          }),
           m.order && note('Order ' + m.order),
-          note(m.message),
           !m.incoming &&
             ['rejected', 'uncertain', 'awaiting relay'].includes(m.delivery) &&
-            h('details', [
-              h('summary', 'Review delivery'),
-              note(
-                'The customer may already have this message. Confirm before resending.',
+            button('Resend message', () =>
+              confirmAction(
+                'Resend message',
+                'The customer may already have this message.',
+                () => post('resend', { messageId: m.id }),
               ),
-              button('Resend message', () =>
-                post('resend', { messageId: m.id }),
-              ),
-            ]),
-        ]),
+            ),
+        ),
       ),
-    ],
-  )
+    ),
+    div(
+      'text-caption q-mb-sm',
+      'NIP-04 messages are encrypted in transit. LNbits stores readable copies.',
+    ),
+    h('div', { key: peer + customer.sequence }, [
+      form('message', 'Send encrypted message', (v) => post('send', v)),
+    ]),
+  ]
 }
-
 const archive = ref(null)
 async function openHistory(stall, offset = 0) {
   const { events } = await call('/manage', 'POST', {
@@ -312,6 +1156,7 @@ function historyPage() {
   const back = async () => {
     await reload()
     archive.value = null
+    close()
   }
   return card(
     h('h2', 'Merchant history · ' + stall.title),
@@ -352,195 +1197,11 @@ function historyPage() {
                 event: item.event,
               })
               archive.value = null
+              close()
             }),
           ]),
       ]),
     ),
-  )
-}
-function entry(e) {
-  const change = (name, data = {}) =>
-    action({ action: name, id: e.id, ...data })
-  const spec =
-    'title description price:number stock:number extra:number:0 image categories'
-  return card(
-    h('h2', e.title),
-    note(e.description),
-    note(e.pubkey),
-    note('Subscription · ' + (e.subscription || 'disconnected')),
-    e.subscription === 'rejected' &&
-      note(
-        'The relay closed the subscription. The schedule will request it again.',
-      ),
-    note('Catalog · ' + (e.catalogState || 'unpublished')),
-    ['stale', 'incomplete', 'rejected'].includes(e.catalogState) &&
-      note('Review the catalog and publish the latest changes.'),
-    button(e.active ? 'Pause' : 'Resume', () => change('toggle')),
-    e.active && [
-      !e.merchant &&
-        h('details', [
-          h('summary', 'Add stall for this merchant'),
-          note(
-            'Share this identity and profile. Each stall has its own wallet, products, shipping and relay connection.',
-          ),
-          form(
-            fields.replace(' importKey:password', ''),
-            'Create linked stall',
-            (v) => action({ ...v, action: 'create', origin, merchant: e.id }),
-            { relay: e.relay, wallet: e.wallet },
-          ),
-        ]),
-      e.merchant && note('Shared merchant · ' + e.merchant),
-      h('details', [
-        h('summary', 'Restore relay history'),
-        note(
-          'Request older signed merchant events and encrypted orders from this relay. Nothing will be published, invoiced or reserved by the import. Disconnect to stop.',
-        ),
-        e.restoreState && note('History · ' + e.restoreState),
-        e.restorePartial &&
-          note(
-            'Partial history. Some events were invalid, conflicting or unreadable. Review missing orders with the customer.',
-          ),
-        button('Start history sync', () => change('restore-history')),
-        button('View merchant history', () => openHistory(e)),
-      ]),
-      h('details', [
-        h('summary', 'Restore an old order'),
-        note(
-          'Paste a signed customer event from before the original merchant stall was created. Restored orders are read-only and have no verified payment or stock reservation.',
-        ),
-        form('signedEvent', 'Restore order', (data) =>
-          change('restore-order', data),
-        ),
-      ]),
-      e.withdrawn &&
-        note('Storefront withdrawn. Republishing reopens checkout.'),
-      button(e.withdrawn ? 'Republish and reopen' : 'Connect and publish', () =>
-        change('connect'),
-      ),
-      button('Customer inbox', () => openMailbox(e)),
-      button('Disconnect', () => change('disconnect')),
-      h('details', [
-        h('summary', 'Share catalog'),
-        note(url(e.id)),
-        qr(url(e.id)),
-      ]),
-      h('details', [
-        h('summary', 'Public merchant profile'),
-        note(
-          'This profile is shared across all stalls with the same merchant key. Changes appear on their storefronts and in future catalog publications.',
-        ),
-        form(
-          'name display_name about picture:url banner:url website:url nip05 lud16',
-          'Save profile',
-          (data) => change('profile', data),
-          e.profile || {},
-        ),
-      ]),
-      h('details', [
-        h('summary', 'Withdraw catalog'),
-        note(
-          'Close this storefront and request relay removal of the stall and products. Shared profiles are retained. The relay can keep copies.',
-        ),
-        form('confirm', 'Request removal', (data) =>
-          change('withdraw', { ...data, pubkey: e.pubkey }),
-        ),
-      ]),
-      h('details', [
-        h('summary', 'Edit stall'),
-        form('title description', 'Save', (data) => change('edit', data), e),
-      ]),
-      h('h3', 'Products · ' + e.currency),
-      ...(e.products || []).map((p) =>
-        h('details', [
-          h(
-            'summary',
-            p.name +
-              ' · ' +
-              p.price +
-              ' · ' +
-              (p.active ? p.quantity + ' left' : 'retired'),
-          ),
-          form(
-            spec,
-            'Save product',
-            (data) =>
-              change('product', {
-                ...data,
-                product: p.id,
-                expectedStock: p.quantity,
-              }),
-            {
-              ...p,
-              title: p.name,
-              stock: p.quantity,
-              image: p.images[0],
-              categories: p.categories.join(', '),
-            },
-          ),
-          h('details', [
-            h('summary', 'Automatic Nostr reply'),
-            note(
-              'Send once per paid order containing this product. Leave blank to disable.',
-            ),
-            form(
-              'text',
-              'Save reply',
-              (data) => change('reply-text', { ...data, product: p.id }),
-              { text: e.replies?.[p.id] || '' },
-            ),
-          ]),
-          ...(e.shipping || []).map((z) =>
-            h('details', [
-              h('summary', 'Shipping · ' + z.name),
-              form(
-                'extra:number:0',
-                'Set zone price',
-                (data) =>
-                  change('surcharge', { ...data, zone: z.id, product: p.id }),
-                { extra: p.shippingCosts?.[z.id] ?? p.extra },
-              ),
-              p.shippingCosts?.[z.id] !== undefined &&
-                button('Use default shipping', () =>
-                  change('surcharge', {
-                    zone: z.id,
-                    product: p.id,
-                    inherit: true,
-                  }),
-                ),
-            ]),
-          ),
-          p.active &&
-            button('Retire product', () => change('retire', { product: p.id })),
-        ]),
-      ),
-      h('details', [
-        h('summary', 'New product'),
-        form(spec, 'Add product', (data) => change('product', data)),
-      ]),
-      h('h3', 'Shipping zones'),
-      ...(e.shipping || []).map((z) =>
-        h('div', [
-          note(z.name + ' · ' + z.cost + ' ' + e.currency),
-          h('details', [
-            h('summary', 'Edit zone · ' + z.name),
-            form(
-              'name cost:number countries',
-              'Save shipping zone',
-              (data) => change('zone', { ...data, zone: z.id, previous: z }),
-              { ...z, countries: z.countries.join(', ') },
-            ),
-          ]),
-          button('Remove zone', () => change('remove-zone', { zone: z.id })),
-        ]),
-      ),
-      h('details', [
-        h('summary', 'New zone'),
-        form('name cost:number:0 countries', 'Add zone', (data) =>
-          change('zone', data),
-        ),
-      ]),
-    ],
   )
 }
 function record(o) {
@@ -633,41 +1294,6 @@ function record(o) {
         change('notify'),
       ),
   )
-}
-function owner() {
-  if (mailbox.value) return messages()
-  if (archive.value) return historyPage()
-  const { entries, orders } = page.value
-  return [
-    button('Refresh', reload),
-    offset.value > 0 &&
-      button('Previous', () => {
-        offset.value -= 10
-        return reload()
-      }),
-    Math.max(entries.length, orders.length) === 10 &&
-      button('Next', () => {
-        offset.value += 10
-        return reload()
-      }),
-    h('div', { class: 'columns' }, [
-      h('div', [
-        card(
-          h('details', { open: !entries.length }, [
-            h('summary', 'New stall with first product'),
-            note(
-              'Leave the key blank to generate a merchant identity. A supplied test key is stored online in owner storage. Disable management request-body logging before import.',
-            ),
-            form(fields, 'Create', (v) =>
-              action({ ...v, action: 'create', origin }),
-            ),
-          ]),
-        ),
-        ...entries.map(entry),
-      ]),
-      h('div', [h('h2', 'Orders'), ...orders.map(record)]),
-    ]),
-  ]
 }
 const checkout = ref(null)
 const warning = ref('')
@@ -769,6 +1395,7 @@ function receipt() {
       button('New purchase', async () => {
         await saveCheckout(null)
         cart.value = {}
+        inCart.value = false
         view.value = 'public'
         await reload()
       }),
@@ -800,55 +1427,217 @@ function customerPage() {
   )
   const price = subtotal / unit
   const total = (subtotal + minor(zone?.cost ?? 0)) / unit
-  return [
-    card(
-      h('h2', p.title),
-      note(p.description),
-      p.profile && [
-        h('strong', p.profile.display_name || p.profile.name),
-        note(p.profile.about),
-        note(p.profile.website),
-      ],
-      ...(p.products || []).map((x) =>
-        h('article', { key: x.id }, [
-          h('strong', x.name),
-          note(x.description),
-          note(x.price + ' ' + p.currency + ' · ' + x.quantity + ' left'),
-          shipping(x) > 0 &&
-            note('Shipping per item · ' + shipping(x) + ' ' + p.currency),
-          h('label', [
-            'Quantity for ' + x.name,
-            h('input', {
-              type: 'number',
-              min: 0,
-              max: Math.min(1000, x.quantity),
-              value: cart.value[x.id] || 0,
-              onInput: (ev) => {
-                cart.value[x.id] = ev.target.valueAsNumber
-              },
-            }),
-          ]),
+  const count = lines.reduce((n, x) => n + x.quantity, 0)
+  const quantity = (x) =>
+    h(Quasar.QInput, {
+      type: 'number',
+      label: 'Quantity for ' + x.name,
+      dense: true,
+      min: 0,
+      max: Math.min(1000, x.quantity),
+      modelValue: cart.value[x.id] || 0,
+      'onUpdate:modelValue': (v) => {
+        const n = Number(v)
+        cart.value[x.id] =
+          Number.isInteger(n) && n >= 0 && n <= Math.min(1000, x.quantity)
+            ? n
+            : 0
+      },
+    })
+  const products = p.products || []
+  const summary = () => [
+    note('Subtotal · ' + price + ' ' + p.currency),
+    zone && note(zone.name + ' · ' + zone.cost + ' ' + p.currency),
+    heading('Total · ' + total + ' ' + p.currency),
+  ]
+
+  const header = [
+    row(
+      div('market-icon'),
+      h(
+        Quasar.QInput,
+        {
+          class: 'col',
+          dense: true,
+          rounded: true,
+          outlined: true,
+          placeholder: 'Filter products',
+          modelValue: search.value,
+          'onUpdate:modelValue': (v) => {
+            search.value = v
+            inCart.value = false
+          },
+        },
+        { append: () => h(Quasar.QIcon, { name: 'search' }) },
+      ),
+      icon('store', 'Stall details', () =>
+        open(p.title, () => [
+          note(p.description),
+          note(p.profile?.about),
+          note(p.profile?.website),
+          note(p.pubkey),
         ]),
       ),
-      note('Subtotal · ' + price + ' ' + p.currency),
-      note('Total · ' + total + ' ' + p.currency),
-      form(
-        'name contact' + (p.shipping?.length ? ' shipping_id address' : ''),
-        'Create invoice',
-        (v) => order({ ...v, items: lines, expectedTotal: total }),
-        { shipping_id: zone?.id },
-      ),
+      button(String(count), () => (inCart.value = true), {
+        icon: 'shopping_cart',
+        flat: true,
+        'aria-label': 'Shopping cart',
+      }),
     ),
+    div('cover rounded-borders'),
+    row(
+      button(p.title, () => (inCart.value = false), {
+        icon: 'home',
+        flat: true,
+        color: undefined,
+      }),
+      inCart.value && ' / Shopping cart',
+      div('col'),
+      p.profile && h('strong', p.profile.display_name || p.profile.name),
+    ),
+    line(),
   ]
+  if (inCart.value)
+    return div(
+      'market',
+      ...header,
+      panel(
+        section(
+          div(
+            'row items-center justify-between',
+            heading('Shopping cart'),
+            button('Clear cart', () => (cart.value = {}), {
+              flat: true,
+              color: 'negative',
+            }),
+          ),
+        ),
+        line(),
+        ...products
+          .filter((x) => cart.value[x.id])
+          .map((x) =>
+            section(
+              row(
+                div('col', x.name, note(x.price + ' ' + p.currency)),
+                div('col', quantity(x)),
+                icon(
+                  'delete',
+                  'Remove ' + x.name,
+                  () => (cart.value[x.id] = 0),
+                ),
+              ),
+              shipping(x) > 0 &&
+                note('Shipping per item · ' + shipping(x) + ' ' + p.currency),
+            ),
+          ),
+        line(),
+        section(
+          count
+            ? div(
+                'row q-col-gutter-md',
+                div(
+                  'col-12 col-sm-6',
+                  ...summary(),
+                  badge('Lightning Network', 'teal'),
+                ),
+                div(
+                  'col-12 col-sm-6',
+                  form(
+                    'name contact' +
+                      (p.shipping?.length ? ' shipping_id address' : ''),
+                    'Create invoice',
+                    (v) => order({ ...v, items: lines, expectedTotal: total }),
+                    { shipping_id: zone?.id },
+                  ),
+                ),
+              )
+            : note('Your cart is empty.'),
+        ),
+      ),
+      button('Continue shopping', () => (inCart.value = false), {
+        icon: 'arrow_back',
+        flat: true,
+      }),
+    )
+  return div(
+    'market',
+    ...header,
+    div(
+      'row q-col-gutter-md',
+      ...products
+        .filter((x) => matches(x.name, x.description, ...x.categories))
+        .map((x) =>
+          div(
+            'col-12 col-sm-6 col-md-3',
+            panel(
+              div(
+                'product-image',
+                h(Quasar.QIcon, {
+                  size: '48px',
+                  name: 'image',
+                  color: 'grey-5',
+                }),
+              ),
+              section(
+                div(
+                  'row justify-end',
+                  button(
+                    undefined,
+                    () => (cart.value[x.id] = (cart.value[x.id] || 0) + 1),
+                    {
+                      icon: 'shopping_cart',
+                      round: true,
+                      size: 'lg',
+                      color: 'blue',
+                      'aria-label': 'Add ' + x.name + ' to cart',
+                      disable:
+                        busy.value ||
+                        (cart.value[x.id] || 0) >= Math.min(1000, x.quantity),
+                    },
+                  ),
+                ),
+                div('text-subtitle2', x.name),
+                row(
+                  h('strong', x.price + ' ' + p.currency),
+                  div('text-positive', x.quantity + ' left'),
+                ),
+                note(x.description),
+                quantity(x),
+              ),
+              line(),
+              button(
+                'View Details',
+                () =>
+                  open(x.name, () => [
+                    note(x.description),
+                    note(x.categories.join(', ')),
+                    ...x.images.map((image) => note(image)),
+                    note(x.price + ' ' + p.currency),
+                    quantity(x),
+                  ]),
+                { flat: true },
+              ),
+            ),
+          ),
+        ),
+    ),
+    count > 0 &&
+      card(
+        ...summary(),
+        button('Checkout', () => (inCart.value = true), {
+          icon: 'shopping_cart',
+        }),
+      ),
+  )
 }
+const inCart = ref(false)
 createApp({
   render: () =>
-    h('main', [
-      h('small', 'LNbits · Market Stalls'),
-      h('h1', title),
-      view.value === 'owner' && note(notice),
+    h('main', { class: view.value === 'public' ? 'public-page' : '' }, [
+      dialog(),
+
       warning.value && note(warning.value),
-      error.value && h('aside', { role: 'alert' }, error.value),
+      !modal.value && alertBox(),
       view.value === 'loading'
         ? note('Connecting…')
         : view.value === 'owner'
