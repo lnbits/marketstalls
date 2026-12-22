@@ -1,0 +1,76 @@
+name: marketstalls-e2e
+
+x-relay: &relay
+  # strfry 1.1.2-150-ge96f967, separate LMDB per service
+  image: ghcr.io/hoytech/strfry@sha256:4773acf70ba58196ba9f5b3dcf73de59aaa500e1ce6460c97ed7d788683a72e4
+  command: [relay]
+  healthcheck:
+    test: ["CMD", "nc", "-z", "127.0.0.1", "7777"]
+    interval: 1s
+    timeout: 2s
+    retries: 30
+
+services:
+  relay1:
+    <<: *relay
+    volumes:
+      - ./strfry.conf:/etc/strfry.conf:ro
+      - relay1:/app/strfry-db
+  relay2:
+    <<: *relay
+    volumes:
+      - ./strfry.conf:/etc/strfry.conf:ro
+      - relay2:/app/strfry-db
+  lnbits:
+    build:
+      context: .
+      target: lnbits
+      additional_contexts:
+        core-src: ${CORE_PATH:-./.sources/lnbits}
+        relay-src: ${MULTIRELAY_PATH:-./.sources/multirelay}
+        stalls-src: ../..
+    volumes:
+      - data:/app/data
+    healthcheck:
+      test: ["CMD", ".venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/v1/health')"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+  market:
+    build:
+      context: .
+      target: market
+      additional_contexts:
+        client-src: ${CLIENT_PATH:-./.sources/nostr-market-app}
+    volumes:
+      - public:/public:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:18080/"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+  runner:
+    profiles: [test]
+    build:
+      context: .
+      target: runner
+      additional_contexts:
+        core-npm: ./.sources/npm
+    # Chromium requires a secure context for NIP-04. Use identical loopback
+    # URLs in Chromium and a developer's browser on Linux or Docker Desktop.
+    network_mode: service:market
+    shm_size: 1gb
+    volumes:
+      - public:/public
+      - state:/state
+      - ./artifacts:/artifacts
+
+networks:
+  default:
+    internal: true
+volumes:
+  relay1:
+  relay2:
+  data:
+  state:
+  public:
