@@ -2,7 +2,7 @@
   "id": "marketstalls",
   "name": "Market Stalls",
   "short_description": "Nostr Webshop/market on LNbits",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "min_lnbits_version": "1.8.0-rc1",
   "extension_type": "wasm",
   "admin_only": true,
