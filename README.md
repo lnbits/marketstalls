@@ -1,6 +1,17 @@
 # Market Stalls
 
-Rust WASM migration of [lnbits/nostrmarket](https://github.com/lnbits/nostrmarket/tree/50e5e00e7449582257d2dbb6c59ea88f342a1f68) for LNbits [dev 1e194543](https://github.com/lnbits/lnbits/commit/1e19454393f2f3b8479ec2decd1e1ff636c20ea8). Use an isolated FakeWallet instance and disposable test data. This is a development prerelease. It does not import Python databases.
+Rust WASM migration of [lnbits/nostrmarket](https://github.com/lnbits/nostrmarket/tree/50e5e00e7449582257d2dbb6c59ea88f342a1f68). Use an isolated FakeWallet instance and disposable test data. This development build requires an LNbits host with the `websocket-open-internal` import, even for direct connections. See the [CI workflow](.github/workflows/ci.yml) for the tested core revision. It does not import Python databases.
+
+## Relay providers
+
+Select **Relay provider** during creation or under **Merchant → Edit relay provider** or **Stalls → Edit stall**. Each stall has its own connection and maintenance job. A change retains the identity, wallet, products, shipping and order history. It cancels any in-progress history or profile request and reconnects a scheduled stall. Review the catalog and choose **Connect and publish** to publish to the new destination.
+
+- **Direct relay** uses the stall’s public `wss://` URL and the admin-approved `websocket.connect` permission. Existing stalls keep their direct URL and default to this mode. Direct connections continue to handle NIP-42 authentication for live orders.
+- **MultiRelay** uses an in-memory connection to [lnbits/multirelay](https://github.com/lnbits/multirelay). Install and enable MultiRelay, approve its listener and upstream permissions, and configure its upstream relays. In Market Stalls approve `websocket.connect_internal` for `multirelay`. Both external MultiRelay endpoints can stay disabled. No URL, token or separate client approval is needed. Use upstreams that accept NIP-04 orders without NIP-42 authentication. Market Stalls never forwards signing keys or responds to authentication challenges on this connection.
+
+The [Python client](https://github.com/lnbits/nostrmarket/blob/50e5e00e7449582257d2dbb6c59ea88f342a1f68/nostr/nostr_client.py) connected to a local [nostrclient multiplexer](https://github.com/lnbits/nostrclient/blob/81852bda41108808d7799f957ec162a647219fd4/router.py). MultiRelay performs the equivalent subscription routing and event deduplication over shared upstream connections. Each internal client uses the subscription ID `orders`. Market Stalls checks the receiving connection, subscription, signature, recipient and catalog before accepting an order.
+
+Use **Refresh connection** to check the selected provider and subscription. If access is revoked or the extension is offline, the user schedule checks again every minute. MultiRelay reports an outage when no upstreams are connected. Queued confirmations and automatic replies wait for recovery. Neither provider switches to the other automatically.
 
 ## Stalls and orders
 
@@ -16,7 +27,7 @@ Under **Restore an old order**, paste a signed NIP-04 customer order event that 
 
 Open **View merchant history** to review snapshots. The freshest signed event for each address wins, with the lowest event ID breaking timestamp ties. Apply a reviewed profile explicitly to update the shared merchant. Restored products and historical payment reports are private reference records. Rebuild live inventory after checking stock and ownership. Restored orders are read-only and appear under **Orders** on the stall that initiated restoration. Historical product IDs may differ from the live catalogs, so the extension does not redistribute archived orders among linked stalls. Conflicting references cannot overwrite an existing order or reserve inventory.
 
-Choose **Connect and publish** to send the signed stall and product catalog to the configured public WSS relay. A user schedule restores the named connection and requests a new subscription after a relay closes one. **Disconnect** removes the schedule. When several linked stalls receive a NIP-15 order, only the matching product catalog can claim it. An order must contain products from one stall. The dashboard distinguishes outstanding messages from positive and negative relay acknowledgments. A positive acknowledgment confirms relay acceptance only. Changes to products, stock and shipping mark the catalog stale. Review the changes and publish again.
+Choose **Connect and publish** to send the signed stall and product catalog through the selected provider. A user schedule restores the named connection and requests a new subscription after a relay closes one. **Disconnect** removes the schedule. When several linked stalls receive a NIP-15 order, only the matching product catalog can claim it. An order must contain products from one stall. The dashboard distinguishes outstanding messages from positive and negative relay acknowledgments. A positive acknowledgment confirms relay acceptance only. Changes to products, stock and shipping mark the catalog stale. Review the changes and publish again.
 
 ## Merchant and customers
 
@@ -27,6 +38,8 @@ Save the public merchant profile before publication to include a signed kind-0 e
 Under **Look up public profile**, request the selected customer's kind-0 metadata from the connected relay. This opt-in request discloses the customer's public key to the relay. The subscription accepts a signed event only from that key on the same connection and expires after 60 seconds. Only the name, display name and about text are shown. New metadata cannot replace private labels. A signature identifies the publishing key and does not establish a real-world identity.
 
 ## Checkout and recovery
+
+NIP-15 pickup orders may omit the address or send null or blank text. Both providers use the same order processing and settlement logic. An identical signed event produces a single inbox entry. A freshly signed request with the same buyer, reference and cart can retrieve the existing invoice. A different cart cannot replace it. Definite cart rejections such as insufficient stock return an encrypted payment response with no payment options. A **review order** entry in the conversation records a failed or interrupted checkout. Check **Client Orders** and the wallet before requesting a fresh checkout. Never rely on a relay acknowledgment as proof of payment.
 
 The storefront stores a private checkout reference through LNbits' browser bridge. Reloading recovers the original invoice or receipt without storing the customer's address in that browser record. Keep the receipt link private. If browser storage is unavailable, save the link manually. A checkout reference is bound to the stall, customer details, cart and shipping choice. Reusing the reference with different details is rejected. Encrypted NIP-15 orders are also bound to the sender's public key and order reference.
 
@@ -44,11 +57,11 @@ Regression checks exercise linked and independent merchants, signed archive conf
 
 Version 0.2.0 adds the private history table in migration 3. Existing stalls keep their keys and profiles. Orders keep the original hash. Replacement history is added on demand. No additional permissions are required.
 
-Each stall has one configured relay. Core defaults allow four active socket connections and the manifest permits four recovery jobs per owner. Use disposable keys only. Catalogs support 25 products and 12 shipping zones. After an uncertain payment, review the original order before accepting another checkout. The extension requires admin approval for outbound WebSockets. Live relays, independent marketplace clients and external currency rates remain unverified.
+Core defaults allow four active socket connections and the manifest permits four recovery jobs per owner. MultiRelay has its own inbound client limit shared across callers. Use disposable keys only. Catalogs support 25 products and 12 shipping zones. After an uncertain payment, review the original order before accepting another checkout. Production relays and external currency rates are outside the isolated test environment.
 
 ## Build and verification
 
-Use Rust 1.96.1, Node.js 24 and Python 3.12. Set `LNBITS_CORE_PATH` to an absolute path to the clean LNbits checkout linked above. In that checkout, run `uv sync --locked`, `npm ci --ignore-scripts` and `npx playwright install chromium`. From this repository run
+Use Rust 1.96.1, Node.js 24 and Python 3.12. Set `LNBITS_CORE_PATH` to an absolute path to the clean LNbits checkout pinned in the CI workflow. In that checkout, run `uv sync --locked`, `npm ci --ignore-scripts` and `npx playwright install chromium`. From this repository run
 
     rustup target add wasm32-wasip2
     make check

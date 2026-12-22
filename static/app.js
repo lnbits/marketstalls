@@ -156,6 +156,7 @@ const labels = {
   title: 'Name',
   price: 'Price',
   stock: 'Quantity',
+  relayProvider: 'Relay provider',
   relay: 'Relay (wss://)',
   currency: 'Unit',
   wallet: 'Wallet',
@@ -197,9 +198,18 @@ const Editor = {
                 z.id,
                 z.name + ' · ' + z.cost + ' ' + page.value.currency,
               ])
-            : null
+            : name === 'relayProvider'
+              ? [
+                  ['direct', 'Direct relay'],
+                  ['multirelay', 'MultiRelay'],
+                ]
+              : null
       values[name] = props.initial[name] ?? options?.[0]?.[0] ?? fallback
       return () => {
+        if (name === 'relay' && values.relayProvider === 'multirelay')
+          return note(
+            'Use the shared upstream relays configured in MultiRelay.',
+          )
         const label = labels[name] || name[0].toUpperCase() + name.slice(1)
         const attrs = {
           name,
@@ -241,6 +251,7 @@ const Editor = {
     })
     async function submit() {
       const data = { ...values }
+      if (data.relayProvider === 'multirelay') delete data.relay
       for (const field of props.fields.split(' ')) {
         const [name, kind] = field.split(':')
         if (kind === 'number') data[name] = Number(data[name])
@@ -290,7 +301,7 @@ function change(e, name, data = {}) {
 function createStall(mode, e) {
   const linked = mode === 'New Stall'
   const fields =
-    'title description wallet:wallet currency:text:SAT relay:url price:number:100 stock:number:10'
+    'title description wallet:wallet currency:text:SAT relayProvider relay:url price:number:100 stock:number:10'
   const imports = mode === 'Import Key'
   edit(
     mode,
@@ -305,7 +316,9 @@ function createStall(mode, e) {
       })
       tab.value = 'Stalls'
     },
-    linked ? { wallet: e.wallet, relay: e.relay } : {},
+    linked
+      ? { wallet: e.wallet, relayProvider: e.relayProvider, relay: e.relay }
+      : {},
     (linked
       ? 'Share this merchant’s identity and profile. '
       : imports
@@ -416,7 +429,11 @@ function merchant(e) {
             note(p.lud16),
           ),
         ),
-        section(note(e.pubkey), note(e.relay)),
+        section(
+          note(e.pubkey),
+          note(relayLabel(e)),
+          e.active && button('Edit relay provider', () => editRelay(e)),
+        ),
       ),
     ),
     div(
@@ -455,13 +472,31 @@ function restore(e) {
     }),
   ])
 }
+function relayLabel(e) {
+  return e.relayProvider === 'multirelay'
+    ? 'MultiRelay'
+    : 'Direct relay · ' + e.relay
+}
+function editRelay(e) {
+  edit(
+    'Edit relay provider',
+    'relayProvider relay:url',
+    'Save relay provider',
+    (data) => change(e, 'edit', data),
+    e,
+    'Changing provider reconnects this stall if scheduled. Publish the catalog again to share it on the new relays.',
+  )
+}
 function connection(e) {
   const enabled = e?.active
+  const status = e?.upstreamError
+    ? 'offline'
+    : e?.subscription || 'disconnected'
   const publish = () =>
     open('Publish NIP-15', () => [
       note(
         'The stall and products will be public on ' +
-          e.relay +
+          relayLabel(e) +
           '. The relay may retain copies.',
       ),
       button(
@@ -473,14 +508,26 @@ function connection(e) {
       ),
     ])
   return card(
+    e &&
+      row(
+        h(
+          'strong',
+          e.relayProvider === 'multirelay' ? 'MultiRelay' : 'Direct relay',
+        ),
+        badge(status, status === 'active' ? 'green' : 'grey'),
+        icon('refresh', 'Refresh connection', reload),
+      ),
+    e?.upstreamError && note(e.upstreamError),
+    e?.relayError && note(e.relayError),
     div(
       'row items-center justify-between q-gutter-y-sm',
       button(
         'Connect',
         () =>
           open('Nostr connection', () => [
-            note(e.relay),
-            note('Subscription · ' + (e.subscription || 'disconnected')),
+            note(relayLabel(e)),
+            note('Subscription · ' + status),
+            e.upstreamError ? note(e.upstreamError) : null,
             e.relayError ? note('Relay response · ' + e.relayError) : null,
             note('Connecting publishes this catalog.'),
             row(
@@ -495,7 +542,7 @@ function connection(e) {
           icon: 'sync',
           iconRight: 'arrow_drop_down',
           disable: !enabled || busy.value,
-          color: e?.subscription === 'active' ? 'green' : 'red',
+          color: status === 'active' ? 'green' : 'red',
         },
       ),
       button(
@@ -606,7 +653,7 @@ function stalls(e) {
               icon('edit', 'Edit stall', () =>
                 edit(
                   'Edit stall',
-                  'title description',
+                  'title description relayProvider relay:url',
                   'Update Stall',
                   (data) => change(s, 'edit', data),
                   s,
@@ -1122,6 +1169,14 @@ function messages() {
             sent: !m.incoming,
           }),
           m.order && note('Order ' + m.order),
+          m.delivery === 'review order' &&
+            div(
+              'text-negative',
+              m.orderError || 'Processing interrupted.',
+              note(
+                'Check Client Orders and the wallet before requesting a new checkout.',
+              ),
+            ),
           !m.incoming &&
             ['rejected', 'uncertain', 'awaiting relay'].includes(m.delivery) &&
             button('Resend message', () =>

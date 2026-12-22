@@ -91,6 +91,8 @@ async function check(route) {
       'Products',
       'Messages',
       'Publish',
+      'Direct relay',
+      'disconnected',
       'Load Orders',
     ])
       assert.ok(text.includes(name), text.join(' '))
