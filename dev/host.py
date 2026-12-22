@@ -718,9 +718,22 @@ async def run_tests(base):
                 assert (await call("GET", "/receipt/" + orders[0]["id"]))[
                     "status"
                 ] == "shipped"
+                # Restarting the host drops in-memory sockets without notifying
+                # the guest. Switch before the next maintenance job can run.
+                await outbound_websockets.stop(EXT)
+                assert not outbound_websockets.connections
+                switched = await owner("edit", relayProvider="multirelay")
+                assert switched["relayProvider"] == "multirelay"
+                assert switched["subscription"] == "disconnected"
+                assert "MultiRelay is missing" in switched["relayError"]
+                assert switched == (await call("GET", "/dashboard"))["entries"][0]
+                assert [f[0] for f in relay.sent] == ["REQ"]
                 await owner("disconnect")
+                restored = await owner("edit", relayProvider="direct")
+                assert restored["relay"] == original["relay"]
+                assert restored["subscription"] == "disconnected"
                 print(
-                    "Verified provider switch, missing target and direct recovery",
+                    "Verified provider switch with a stale socket, missing target and direct recovery",
                     flush=True,
                 )
                 print(

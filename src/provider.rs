@@ -64,7 +64,7 @@ pub(super) fn edit(v: &V) -> Res {
     if entry["active"] == true && entry["schedule"].is_string() {
         // Keep the original schedule even if the new provider is unavailable.
         // Never publish the catalog to a new destination without confirmation.
-        return subscribe(&entry, true);
+        return subscribe(&entry, Subscribe::Edit);
     }
     Ok(entry)
 }
@@ -119,19 +119,13 @@ pub(super) fn open(e: &V, key: &str) -> Res<String> {
     if let Some(id) = result.connection_id {
         return Ok(id);
     }
-    let reason = match result.error.as_deref() {
+    Err(match result.error.as_deref() {
         Some("unauthorized") => "Ask an admin to approve the internal connection to MultiRelay.",
         Some("unavailable") => "MultiRelay is missing, disabled or has no permission to listen.",
         Some("limit") => "WebSocket connection limit reached. Disconnect another stall.",
         Some("conflict") => "A previous connection is still closing. Retry shortly.",
         _ => "MultiRelay connection failed. Check the extension and its permissions.",
-    };
-    change(E, key, |entry| {
-        closed(entry, 1008);
-        entry["relayError"] = json!(reason);
-        Ok(())
-    })?;
-    Err(reason)
+    })
 }
 
 pub(super) fn notice(e: &mut V, message: &V) -> bool {

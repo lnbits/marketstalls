@@ -11,7 +11,7 @@ Select **Relay provider** during creation or under **Merchant → Edit relay pro
 
 The [Python client](https://github.com/lnbits/nostrmarket/blob/50e5e00e7449582257d2dbb6c59ea88f342a1f68/nostr/nostr_client.py) connected to a local [nostrclient multiplexer](https://github.com/lnbits/nostrclient/blob/81852bda41108808d7799f957ec162a647219fd4/router.py). MultiRelay performs the equivalent subscription routing and event deduplication over shared upstream connections. Each internal client uses the subscription ID `orders`. Market Stalls checks the receiving connection, subscription, signature, recipient and catalog before accepting an order.
 
-Use **Refresh connection** to check the selected provider and subscription. If access is revoked or the extension is offline, the user schedule checks again every minute. MultiRelay reports an outage when no upstreams are connected. Queued confirmations and automatic replies wait for recovery. Neither provider switches to the other automatically.
+Use **Refresh connection** to check the selected provider and subscription. If MultiRelay is unavailable when you switch, the dashboard shows the saved provider and the connection error. The user schedule checks again every minute. MultiRelay reports an outage when no upstreams are connected. Queued confirmations and automatic replies wait for recovery. Neither provider switches to the other automatically.
 
 ## Stalls and orders
 

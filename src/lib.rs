@@ -1713,7 +1713,7 @@ use lnbits::extension::scheduler;
 fn maintain(v: V) -> Res {
     let e = get(E, field(&v["data"], "id")?, None)?;
     if e["active"] == true && e["schedule"] == v["scheduleId"] && e["schedule"].is_string() {
-        let connected = subscribe(&e, false)?;
+        let connected = subscribe(&e, Subscribe::Maintain)?;
         history::resume(&connected)?;
         if connected["historyOnly"] == true || !provider::ready(&connected) {
             return Ok(json!({"ok":true}));
@@ -1782,14 +1782,38 @@ fn connect(e: &V) -> Res {
             Ok(())
         })?;
     }
-    subscribe(e, true)
+    subscribe(e, Subscribe::Connect)
 }
-fn subscribe(e: &V, force: bool) -> Res {
+enum Subscribe {
+    Connect,
+    Edit,
+    Maintain,
+}
+fn subscribe(e: &V, action: Subscribe) -> Res {
     let key = field(e, "id")?;
-    let socket = provider::open(e, key)?;
+    let socket = match provider::open(e, key) {
+        Ok(socket) => socket,
+        Err(reason) => {
+            let saved = change(E, key, |entry| {
+                provider::closed(entry, 1008);
+                entry["relayError"] = json!(reason);
+                Ok(())
+            })?;
+            // An edit already saved the new provider. Show it and its error
+            // on the dashboard instead of leaving the old provider visible.
+            return match action {
+                Subscribe::Edit => Ok(saved),
+                _ => Err(reason),
+            };
+        }
+    };
     let stale =
         e["subscription"] == "requested" && now().saturating_sub(num(e, "requestedAt")) > 90;
-    if !force && !stale && e["socket"] == socket && e["subscription"] != "rejected" {
+    if matches!(action, Subscribe::Maintain)
+        && !stale
+        && e["socket"] == socket
+        && e["subscription"] != "rejected"
+    {
         return Ok(e.clone());
     }
     // Admission can finish while this invocation is still running. Persist
