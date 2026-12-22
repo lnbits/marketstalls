@@ -27,7 +27,8 @@ def local_packages():
     archives = {}
     for package in Path("/packages").glob("*.zip"):
         with ZipFile(package) as archive:
-            config = json.loads(archive.read(package.name.split("-")[0].split(".")[0] + "/config.json"))
+            extension = package.stem.split("-")[0]
+            config = json.loads(archive.read(f"{extension}/config.json"))
         name = config["id"]
         url = f"https://fixtures.invalid/{package.name}"
         details = f"https://fixtures.invalid/{name}/config.json"

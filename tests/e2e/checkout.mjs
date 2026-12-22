@@ -35,8 +35,8 @@ export async function customer(label, live = relays) {
 
 // Query actual independent relay databases. Never read or alter app component
 // state. Use the same disposable buyer identity to decrypt signed events.
-export async function history(page, url, filter) {
-  return page.evaluate(async ({url, filter}) => {
+export async function history(page, url, filter, orderEnvelope = false) {
+  return page.evaluate(async ({url, filter, orderEnvelope}) => {
     const tools = window.NostrTools
     const account = JSON.parse(localStorage['nostrmarket.account'].slice(9))
     const relay = tools.relayInit(url)
@@ -52,10 +52,11 @@ export async function history(page, url, filter) {
           throw Error('Unexpected DM recipient')
         const peer = recipient === account.pubkey ? event.pubkey : recipient
         const data = await tools.nip04.decrypt(account.privkey, peer, event.content)
+        if (orderEnvelope) return {eventId: event.id, order: JSON.parse(data)}
         try { return JSON.parse(data) } catch { return data }
       }))
     } finally { relay.close() }
-  }, {url, filter})
+  }, {url, filter, orderEnvelope})
 }
 
 export async function replies(buyer, predicate, count = 1) {
@@ -151,17 +152,22 @@ export async function submit(buyer, amount) {
   assert.equal(order.details.address, buyer.address)
   for (const item of order.details.items) quantities[item.product_id] -= item.quantity
   const reference = order.details.reference
+  const eventIds = new Set()
   for (const url of buyer.live) {
     let events
     await wait('customer event stored on ' + url, async () => {
-      events = await history(page, url, {kinds: [4], authors: [peer], '#p': [merchant.pubkey]})
+      events = await history(page, url, {
+        kinds: [4], authors: [peer], '#p': [merchant.pubkey]
+      }, true)
       return events.length > 0
     })
     assert.equal(events.length, 1)
-    assert.equal(events[0].id, reference)
-    assert.equal(events[0].address, buyer.address || null)
-    buyer.request = events[0]
+    eventIds.add(events[0].eventId)
+    assert.equal(events[0].order.id, reference)
+    assert.equal(events[0].order.address, buyer.address || null)
+    buyer.request = events[0].order
   }
+  assert.equal(eventIds.size, 1, 'same signed order event on every live relay')
   Object.assign(buyer, {invoice, order, reference, quantities})
   await replies(buyer, m => m.type === 1 && m.id === reference && m.payment_options[0]?.link === invoice)
   const received = await forOrder(buyer)

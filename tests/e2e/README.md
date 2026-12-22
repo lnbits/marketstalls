@@ -43,6 +43,9 @@ digests or commits.
 * LNbits runs the real installer, permission validation, scheduler, WASM host
   and FakeWallet. The server fixture supplies only the built release archives
   and metadata, an exchange price of 100,000 USD/BTC and the test dialer.
+  The fixture sets invoice expiry to 90 seconds. It allows three seconds per
+  storage transaction and 15 seconds per invocation to accommodate video
+  recording and concurrent browser contexts on Docker Desktop.
 * In the test process only, the outbound WebSocket dialer maps two exact
   `wss://*.example/` addresses to two strfry services on separate volumes.
   Every other destination fails. This exercises the internal transport and
