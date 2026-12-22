@@ -72,6 +72,12 @@ digests or commits.
   with identical subscription IDs, relay and LNbits restarts, provider
   changes and permission revocation and restoration.
 
+The unmodified client can group two notifications for the same DM under a
+single badge marked “2”. Its `MarketPage.vue` deduplicates stored messages
+but handles the structured notification from each relay. The tests compare
+signed event IDs across both relay histories for the submitted order, invoice
+and status updates. They also check invoice count, settlement and stock.
+
 Successful checkout screenshots are written under `tests/e2e/artifacts/`.
 A failed phase also keeps Compose logs, Playwright traces, screenshots and
 videos. Treat these as sensitive test data because they can contain disposable

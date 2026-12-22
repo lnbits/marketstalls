@@ -35,8 +35,8 @@ export async function customer(label, live = relays) {
 
 // Query actual independent relay databases. Never read or alter app component
 // state. Use the same disposable buyer identity to decrypt signed events.
-export async function history(page, url, filter, orderEnvelope = false) {
-  return page.evaluate(async ({url, filter, orderEnvelope}) => {
+export async function history(page, url, filter) {
+  return page.evaluate(async ({url, filter}) => {
     const tools = window.NostrTools
     const account = JSON.parse(localStorage['nostrmarket.account'].slice(9))
     const relay = tools.relayInit(url)
@@ -52,21 +52,27 @@ export async function history(page, url, filter, orderEnvelope = false) {
           throw Error('Unexpected DM recipient')
         const peer = recipient === account.pubkey ? event.pubkey : recipient
         const data = await tools.nip04.decrypt(account.privkey, peer, event.content)
-        if (orderEnvelope) return {eventId: event.id, order: JSON.parse(data)}
-        try { return JSON.parse(data) } catch { return data }
+        let content
+        try { content = JSON.parse(data) } catch { content = data }
+        return {id: event.id, content}
       }))
     } finally { relay.close() }
-  }, {url, filter, orderEnvelope})
+  }, {url, filter})
 }
 
 export async function replies(buyer, predicate, count = 1) {
   const {page, peer, merchant, destinations} = buyer
+  const ids = new Set()
   for (const url of destinations) {
     await wait('signed encrypted merchant replies on ' + url, async () => {
       const events = await history(page, url, {kinds: [4], authors: [merchant.pubkey], '#p': [peer]})
-      return events.filter(predicate).length === count
+      const matching = events.filter(e => predicate(e.content))
+      if (matching.length !== count) return false
+      for (const event of matching) ids.add(event.id)
+      return true
     })
   }
+  assert.equal(ids.size, count, 'same signed merchant replies on every relay')
 }
 
 // A normal browser order generates a new reference. Exercise retries with the
@@ -158,14 +164,14 @@ export async function submit(buyer, amount) {
     await wait('customer event stored on ' + url, async () => {
       events = await history(page, url, {
         kinds: [4], authors: [peer], '#p': [merchant.pubkey]
-      }, true)
+      })
       return events.length > 0
     })
     assert.equal(events.length, 1)
-    eventIds.add(events[0].eventId)
-    assert.equal(events[0].order.id, reference)
-    assert.equal(events[0].order.address, buyer.address || null)
-    buyer.request = events[0].order
+    eventIds.add(events[0].id)
+    assert.equal(events[0].content.id, reference)
+    assert.equal(events[0].content.address, buyer.address || null)
+    buyer.request = events[0].content
   }
   assert.equal(eventIds.size, 1, 'same signed order event on every live relay')
   Object.assign(buyer, {invoice, order, reference, quantities})
