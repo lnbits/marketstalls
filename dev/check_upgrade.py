@@ -17,7 +17,7 @@ import uvicorn
 CORE = Path(os.environ["LNBITS_CORE_PATH"]).resolve()
 SOURCE = "https://fixtures.invalid/extensions-dev.json"
 EXT = "marketstalls"
-PREVIOUS_SHA256 = "5812415e1eb95abc61aeb3c15a1e0a786c2ed553b7f9d253999246f2dcc0405a"
+PREVIOUS_SHA256 = "d562deeb4572869d05304843fe2b123678887eef36b78defb3ae10f5ab6e9711"
 OLD, NEW = [Path(p).resolve() for p in sys.argv[1:]]
 assert hashlib.sha256(OLD.read_bytes()).hexdigest() == PREVIOUS_SHA256
 
