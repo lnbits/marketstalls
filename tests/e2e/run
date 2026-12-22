@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 core_rev=07ad0339a39fd14c33586b7888e11fd796efae48
-relay_rev=e73b388e21dfb270c653382bf40f982fd3cad7888cb5e76d43831d2a3f6f2eec
+relay_rev=cec67e02c94bc4da61329b2b2ffeccde32107323202235f6820364ac0a007aa7
 client_rev=4f849dc4632e189729b07f0e0239ea3de7f879a4
 
 # Never modify an existing checkout, including the upstream marketplace.
