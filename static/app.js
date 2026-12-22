@@ -481,6 +481,7 @@ function connection(e) {
           open('Nostr connection', () => [
             note(e.relay),
             note('Subscription · ' + (e.subscription || 'disconnected')),
+            e.relayError ? note('Relay response · ' + e.relayError) : null,
             note('Connecting publishes this catalog.'),
             row(
               button('Connect and publish', publish),
