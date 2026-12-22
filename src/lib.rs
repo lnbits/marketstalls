@@ -130,6 +130,7 @@ fn owner_view(mut v: V) -> V {
         "token",
         "otp",
         "challenge",
+        "pendingAuth",
         "statusToken",
     ] {
         v.as_object_mut().unwrap().remove(k);
@@ -1781,12 +1782,13 @@ fn subscribe(e: &V, force: bool) -> Res {
     let mut current = e.clone();
     current["socket"] = json!(c.connection_id);
     if e["historyOnly"] != true {
-        send(
-            &current,
-            json!(["REQ",key,{"kinds":[KIND],"#p":[e["pubkey"]],"since":now().saturating_sub(300)}]),
-        )?;
+        request_orders(&current)?;
     }
     change(E, key, |entry| {
+        if entry["socket"] != current["socket"] {
+            entry["pendingAuth"] = V::Null;
+            entry["relayError"] = V::Null;
+        }
         entry["socket"] = current["socket"].clone();
         entry["historyOnly"] = json!(e["historyOnly"] == true);
         entry["requestedAt"] = json!(now());
@@ -1837,6 +1839,48 @@ fn catalog_ack(e: &mut V, event: &str, accepted: bool) -> bool {
     }
     true
 }
+fn request_orders(e: &V) -> Res<()> {
+    send(
+        e,
+        json!(["REQ",field(e,"id")?,{"kinds":[KIND],"#p":[e["pubkey"]],"since":now().saturating_sub(300),"limit":100}]),
+    )
+}
+
+fn auth_request(e: &V, challenge: &V, timestamp: u64) -> Option<V> {
+    let value = challenge.as_str()?;
+    if e["historyOnly"] == true || e["active"] != true || value.is_empty() || value.len() > 1024 {
+        return None;
+    }
+    // Bind the signature to the configured endpoint, never a URL supplied by the relay.
+    Some(json!({"kind":22242,"created_at":timestamp,"content":"",
+        "tags":[["relay",e["relay"]],["challenge",value]]}))
+}
+
+fn relay_reason(reason: &V) -> String {
+    reason
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
+fn auth_result(e: &mut V, frame: &V) -> Option<bool> {
+    if !e["pendingAuth"].is_string() || e["pendingAuth"] != frame[1] {
+        return None;
+    }
+    let accepted = frame[2].as_bool()?;
+    e["pendingAuth"] = V::Null;
+    if !accepted {
+        e["relayError"] = json!(format!(
+            "Authentication failed: {}",
+            relay_reason(&frame[3])
+        ));
+    }
+    Some(accepted)
+}
+
 fn relay_control(socket: &str, frame: &V) -> Res<()> {
     let Some(mut e) = rows(E, json!({"provider":socket}), 0)?.pop() else {
         return Ok(());
@@ -1845,10 +1889,20 @@ fn relay_control(socket: &str, frame: &V) -> Res<()> {
         return Ok(());
     }
     match frame[0].as_str() {
+        Some("AUTH") => {
+            let Some(unsigned) = auth_request(&e, &frame[1], now()) else {
+                return Ok(());
+            };
+            let signed = sign(&e, unsigned)?;
+            e["pendingAuth"] = json!(field(&signed, "id")?);
+            send(&e, json!(["AUTH", signed]))?;
+        }
         Some("CLOSED") if frame[1] == e["id"] => {
+            e["relayError"] = json!(relay_reason(&frame[2]));
             e["subscription"] = json!("rejected");
         }
         Some("EOSE") if frame[1] == e["id"] && e["subscription"] == "requested" => {
+            e["relayError"] = V::Null;
             e["subscription"] = json!("active");
         }
         Some("OK") => {
@@ -1861,7 +1915,13 @@ fn relay_control(socket: &str, frame: &V) -> Res<()> {
             let Some(accepted) = frame[2].as_bool() else {
                 return Ok(());
             };
-            if !catalog_ack(&mut e, event, accepted) {
+            if let Some(authenticated) = auth_result(&mut e, frame) {
+                if authenticated && e["historyOnly"] != true && e["active"] == true {
+                    request_orders(&e)?;
+                    e["requestedAt"] = json!(now());
+                    e["subscription"] = json!("requested");
+                }
+            } else if !catalog_ack(&mut e, event, accepted) {
                 for table in [O, M] {
                     if let Some(mut o) =
                         rows(table, json!({"parent":e["id"],"provider":event}), 0)?.pop()
@@ -2053,4 +2113,28 @@ fn linked_stalls_accept_only_their_own_orders() {
         &b,
         &json!({"items":[{"product_id":"coffee"},{"product_id":"tea"}]})
     ));
+}
+
+#[test]
+fn relay_auth_is_bound_to_the_live_merchant_and_acknowledged_once() {
+    let mut e = json!({"active":true,"relay":"wss://relay.example/","pendingAuth":"a","subscription":"rejected"});
+    assert_eq!(
+        auth_request(&e, &json!("token"), 123).unwrap(),
+        json!({
+            "kind":22242,"created_at":123,"content":"","tags":[["relay","wss://relay.example/"],["challenge","token"]]
+        })
+    );
+    assert!(auth_request(&e, &json!(""), 123).is_none());
+    assert!(auth_request(&e, &json!("x".repeat(1025)), 123).is_none());
+    assert_eq!(auth_result(&mut e, &json!(["OK", "other", true])), None);
+    assert_eq!(auth_result(&mut e, &json!(["OK", "a", true])), Some(true));
+    assert_eq!(auth_result(&mut e, &json!(["OK", "a", true])), None);
+    e["pendingAuth"] = json!("b");
+    assert_eq!(
+        auth_result(&mut e, &json!(["OK", "b", false, "blocked"])),
+        Some(false)
+    );
+    assert_eq!(e["relayError"], "Authentication failed: blocked");
+    e["historyOnly"] = json!(true);
+    assert!(auth_request(&e, &json!("token"), 123).is_none());
 }

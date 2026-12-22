@@ -275,6 +275,25 @@ async def run_tests(base):
                     json.dumps(["OK", relay.sent[1][1]["id"], False, "blocked"])
                 )
                 await expect_field("entries", "catalogState", "rejected")
+                # Public catalog writes and encrypted order reads can have different policies.
+                await relay.inbox.put(json.dumps(["AUTH", "checkout-challenge"]))
+                await relay.inbox.put(
+                    json.dumps(["CLOSED", entry["id"], "auth-required: private messages"])
+                )
+                await expect_field("entries", "subscription", "rejected")
+                await expect_field("entries", "relayError", "auth-required: private messages")
+                assert relay.sent[-1][0] == "AUTH"
+                auth = relay.sent[-1][1]
+                assert nip.Event.from_json(json.dumps(auth)).verify()
+                assert auth["kind"] == 22242 and auth["pubkey"] == entry["pubkey"]
+                assert ["relay", "wss://relay.example.com/"] in auth["tags"]
+                assert ["challenge", "checkout-challenge"] in auth["tags"]
+                await relay.inbox.put(json.dumps(["OK", auth["id"], True, ""]))
+                await expect_field("entries", "subscription", "requested")
+                assert relay.sent[-1][:2] == ["REQ", entry["id"]]
+                assert relay.sent[-1][2]["#p"] == [entry["pubkey"]]
+                assert relay.sent[-1][2]["kinds"] == [4]
+                before_order = len(relay.sent)
                 await relay.inbox.put(json.dumps(["EOSE", entry["id"]]))
                 await expect_field("entries", "subscription", "active")
                 req = {
@@ -300,7 +319,7 @@ async def run_tests(base):
                         break
                 assert len(orders) == 1
                 for attempt in range(25):
-                    if len(relay.sent) > 4:
+                    if len(relay.sent) > before_order:
                         break
                     await asyncio.sleep(0.1)
                 message = json.loads(
@@ -321,7 +340,7 @@ async def run_tests(base):
                     json.dumps(["EVENT", entry["id"], json.loads(fresh.as_json())])
                 )
                 async with asyncio.timeout(10):
-                    while len(relay.sent) < 6:
+                    while len(relay.sent) < before_order + 2:
                         await asyncio.sleep(0.1)
                 repeated = json.loads(
                     await signer.nip04_decrypt(target, relay.sent[-1][1]["content"])
