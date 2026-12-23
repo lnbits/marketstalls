@@ -1,6 +1,7 @@
 use lnbits::extension::host as h;
 mod history;
 mod invoices;
+mod provider;
 use invoices::*;
 use serde_json::{Value as V, json};
 wit_bindgen::generate!({path:"wasm/marketstalls.wit",world:"marketstalls", generate_all});
@@ -111,6 +112,9 @@ fn wallet_list() -> Vec<V> {
         .collect()
 }
 fn owner_view(mut v: V) -> V {
+    if v["products"].is_array() && v.get("relayProvider").is_none() {
+        v["relayProvider"] = json!("direct");
+    }
     for k in [
         "secret",
         "wrapped",
@@ -173,13 +177,7 @@ fn manage(v: V) -> Res {
             put(E, &e, None)?;
             Ok(owner_view(e))
         }
-        "edit" => Ok(owner_view(change(E, field(&v, "id")?, |e| {
-            catalog_changed(e);
-            e["title"] = json!(validate_title(&v)?);
-            e["description"] = json!(text(&v, "description"));
-
-            Ok(())
-        })?)),
+        "edit" => provider::edit(&v).map(owner_view),
         "disconnect" => disconnect(&get(E, field(&v, "id")?, None)?),
         "toggle" => {
             let e = change(E, field(&v, "id")?, |e| {
@@ -574,7 +572,7 @@ fn customer(t: &str, stall: &str, peer: &str) -> Res {
 fn write_message(t: &str, c: &mut V, body: &str, state: &str, order: &str) -> Res {
     let n = num(c, "sequence") + 1;
     c["sequence"] = json!(n);
-    let incoming = state == "received";
+    let incoming = matches!(state, "received" | "review order");
     if incoming {
         c["unread"] = json!(num(c, "unread") + 1);
     }
@@ -1028,7 +1026,7 @@ fn admin(v: V) -> Res {
                 o["tracking"] = json!(text(&v, "tracking"));
                 Ok(())
             })?;
-            if o["details"]["peer"].is_string() && e["socket"].is_string() {
+            if o["details"]["peer"].is_string() && provider::ready(&e) {
                 notify(&e, &o)?
             }
             Ok(owner_view(o))
@@ -1294,6 +1292,18 @@ fn incoming(e: &V, peer: &str, v: &V) -> Res {
     };
     notify(e, &invoice)?;
     Ok(json!({"received":true}))
+}
+// Only report definite cart rejections to the buyer. An interrupted invoice or
+// an uncertain send must be reconciled before the customer tries again.
+fn rejection(reason: &str) -> Option<&'static str> {
+    match reason {
+        "Insufficient stock" => Some("Insufficient stock"),
+        "Unknown product" | "Catalog withdrawn" => Some("Product unavailable"),
+        "Order reference already in use" => Some("Order reference already in use"),
+        "Choose a shipping zone" => Some("Choose a shipping zone"),
+        "Amount out of range" | "Duplicate product" | "Order too large" => Some("Invalid order"),
+        _ => None,
+    }
 }
 fn submit(mut v: V) -> Res {
     let e = get(E, field(&v, "id")?, None)?;
@@ -1602,17 +1612,7 @@ fn settlement_is_bound_to_the_invoice() {
 
 use lnbits::extension::nostr as nip;
 fn identity(e: &mut V, v: &V) -> Res<()> {
-    let url = url::Url::parse(field(v, "relay")?).map_err(|_| "Invalid relay")?;
-    if url.scheme() != "wss"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url.query().is_some()
-        || url.host().is_none()
-    {
-        return Err("Use a public WSS relay");
-    }
-    e["relay"] = json!(url.as_str());
+    provider::configure(e, v)?;
     let private = text(v, "importKey");
     if !text(v, "merchant").is_empty() {
         let root = get(E, field(v, "merchant")?, None)?;
@@ -1713,9 +1713,9 @@ use lnbits::extension::scheduler;
 fn maintain(v: V) -> Res {
     let e = get(E, field(&v["data"], "id")?, None)?;
     if e["active"] == true && e["schedule"] == v["scheduleId"] && e["schedule"].is_string() {
-        let connected = subscribe(&e, false)?;
+        let connected = subscribe(&e, Subscribe::Maintain)?;
         history::resume(&connected)?;
-        if connected["historyOnly"] == true {
+        if connected["historyOnly"] == true || !provider::ready(&connected) {
             return Ok(json!({"ok":true}));
         }
         let r = &connected["refresh"];
@@ -1749,13 +1749,8 @@ fn disconnect(e: &V) -> Res {
         finish_profile(e, None, "disconnected", false)?;
     }
     let saved = change(E, field(e, "id")?, |row| {
-        row["subscription"] = json!("disconnected");
+        provider::reset(row);
         row["schedule"] = V::Null;
-        if row["restoreRequest"].is_object() {
-            row["restoreState"] = json!("cancelled");
-            row["restoreRequest"] = V::Null;
-        }
-        row["socket"] = V::Null;
         Ok(())
     })?;
     if let Some(job) = e["schedule"].as_str() {
@@ -1764,11 +1759,7 @@ fn disconnect(e: &V) -> Res {
             scope: "user".into(),
         });
     }
-    if let Some(socket) = e["socket"].as_str() {
-        h::websocket_close(&h::Connection {
-            connection_id: socket.into(),
-        });
-    }
+    provider::close(e);
     Ok(owner_view(saved))
 }
 fn connect(e: &V) -> Res {
@@ -1791,30 +1782,49 @@ fn connect(e: &V) -> Res {
             Ok(())
         })?;
     }
-    subscribe(e, true)
+    subscribe(e, Subscribe::Connect)
 }
-fn subscribe(e: &V, force: bool) -> Res {
+enum Subscribe {
+    Connect,
+    Edit,
+    Maintain,
+}
+fn subscribe(e: &V, action: Subscribe) -> Res {
     let key = field(e, "id")?;
-    let c = h::websocket_open(&h::OpenRequest {
-        url: field(e, "relay")?.into(),
-        name: Some(key.into()),
-    });
+    let socket = match provider::open(e, key) {
+        Ok(socket) => socket,
+        Err(reason) => {
+            let saved = change(E, key, |entry| {
+                provider::closed(entry, 1008);
+                entry["relayError"] = json!(reason);
+                Ok(())
+            })?;
+            // An edit already saved the new provider. Show it and its error
+            // on the dashboard instead of leaving the old provider visible.
+            return match action {
+                Subscribe::Edit => Ok(saved),
+                _ => Err(reason),
+            };
+        }
+    };
     let stale =
         e["subscription"] == "requested" && now().saturating_sub(num(e, "requestedAt")) > 90;
-    if !force && !stale && e["socket"] == c.connection_id && e["subscription"] != "rejected" {
+    if matches!(action, Subscribe::Maintain)
+        && !stale
+        && e["socket"] == socket
+        && e["subscription"] != "rejected"
+    {
         return Ok(e.clone());
     }
-    let mut current = e.clone();
-    current["socket"] = json!(c.connection_id);
-    if e["historyOnly"] != true {
-        request_orders(&current)?;
-    }
-    change(E, key, |entry| {
-        if entry["socket"] != current["socket"] {
+    // Admission can finish while this invocation is still running. Persist
+    // the ID first so even an interrupted send can receive its close event.
+    let current = change(E, key, |entry| {
+        if entry["socket"] != socket {
             entry["pendingAuth"] = V::Null;
             entry["relayError"] = V::Null;
+            entry["upstreamError"] = V::Null;
         }
-        entry["socket"] = current["socket"].clone();
+        entry["socket"] = json!(socket);
         entry["historyOnly"] = json!(e["historyOnly"] == true);
         entry["requestedAt"] = json!(now());
         entry["subscription"] = json!(if e["historyOnly"] == true {
@@ -1823,7 +1833,11 @@ fn subscribe(e: &V, force: bool) -> Res {
             "requested"
         });
         Ok(())
-    })
+    })?;
+    if current["historyOnly"] != true {
+        request_orders(&current)?;
+    }
+    Ok(current)
 }
 fn reply(e: &V, peer: &str, data: V) -> Res<String> {
     send_text(e, peer, &data.to_string())
@@ -1864,16 +1878,30 @@ fn catalog_ack(e: &mut V, event: &str, accepted: bool) -> bool {
     }
     true
 }
+fn orders_subscription(e: &V) -> Res<&str> {
+    // Each stall has its own connection. MultiRelay scopes a short, stable
+    // subscription ID to that client without needing a private storage ID.
+    if e["relayProvider"] == "multirelay" {
+        Ok("orders")
+    } else {
+        field(e, "id")
+    }
+}
 fn request_orders(e: &V) -> Res<()> {
     send(
         e,
-        json!(["REQ",field(e,"id")?,{"kinds":[KIND],"#p":[e["pubkey"]],"since":now().saturating_sub(300),"limit":100}]),
+        json!(["REQ",orders_subscription(e)?,{"kinds":[KIND],"#p":[e["pubkey"]],"since":now().saturating_sub(300),"limit":100}]),
     )
 }
 
 fn auth_request(e: &V, challenge: &V, timestamp: u64) -> Option<V> {
     let value = challenge.as_str()?;
-    if e["historyOnly"] == true || e["active"] != true || value.is_empty() || value.len() > 1024 {
+    if !provider::direct(e)
+        || e["historyOnly"] == true
+        || e["active"] != true
+        || value.is_empty()
+        || value.len() > 1024
+    {
         return None;
     }
     // Bind the signature to the configured endpoint, never a URL supplied by the relay.
@@ -1922,11 +1950,17 @@ fn relay_control(socket: &str, frame: &V) -> Res<()> {
             e["pendingAuth"] = json!(field(&signed, "id")?);
             send(&e, json!(["AUTH", signed]))?;
         }
-        Some("CLOSED") if frame[1] == e["id"] => {
-            e["relayError"] = json!(relay_reason(&frame[2]));
-            e["subscription"] = json!("rejected");
+        Some("NOTICE") if e["relayProvider"] == "multirelay" => {
+            if !provider::notice(&mut e, &frame[1]) {
+                return Ok(());
+            }
         }
-        Some("EOSE") if frame[1] == e["id"] && e["subscription"] == "requested" => {
+        Some("CLOSED") if frame[1] == orders_subscription(&e)? => {
+            provider::rejected(&mut e, &frame[2]);
+        }
+        Some("EOSE")
+            if frame[1] == orders_subscription(&e)? && e["subscription"] == "requested" =>
+        {
             e["relayError"] = V::Null;
             e["subscription"] = json!("active");
         }
@@ -1962,10 +1996,7 @@ fn relay_control(socket: &str, frame: &V) -> Res<()> {
                 return Ok(());
             }
         }
-        None if frame.is_null() => {
-            e["socket"] = V::Null;
-            e["subscription"] = json!("disconnected");
-        }
+        None if frame["type"] == "closed" => provider::closed(&mut e, num(frame, "code")),
         _ => return Ok(()),
     }
     put(E, &e, None)
@@ -2027,13 +2058,16 @@ fn decrypt_message(e: &V, event: &V, peer: &str, relay: bool) -> Res<String> {
 }
 fn relay(v: V) -> Res {
     if v["type"] == "closed" {
-        relay_control(field(&v, "connectionId")?, &V::Null)?;
+        relay_control(field(&v, "connectionId")?, &v)?;
         return Ok(json!({}));
     }
     if v["type"] != "message" {
         return Ok(json!({}));
     }
     let frame: V = serde_json::from_str(text(&v, "text")).map_err(|_| "Invalid message")?;
+    if !frame.is_array() {
+        return Err("Invalid relay frame");
+    }
     if frame[1]
         .as_str()
         .is_some_and(|s| s.starts_with(history::PREFIX))
@@ -2052,9 +2086,14 @@ fn relay(v: V) -> Res {
         relay_control(field(&v, "connectionId")?, &frame)?;
         return Ok(json!({}));
     }
-    let e = active(frame[1].as_str().ok_or("Unknown subscription")?)?;
+    let socket = field(&v, "connectionId")?;
+    let e = rows(E, json!({"provider":socket}), 0)?
+        .pop()
+        .ok_or("Unknown connection")?;
     let event = &frame[2];
-    if field(&v, "connectionId")? != field(&e, "socket")?
+    if socket != field(&e, "socket")?
+        || e["active"] != true
+        || frame[1] != orders_subscription(&e)?
         || e["historyOnly"] == true
         || event["kind"] != KIND
         || (e["imported"] == true && num(event, "created_at") < num(&e, "created"))
@@ -2091,7 +2130,7 @@ fn relay(v: V) -> Res {
         plaintext
     };
     let event_id = field(event, "id")?;
-    tx(|t| {
+    let saved = tx(|t| {
         if h::storage_get(&h::StorageGetRequest {
             table: "inbox".into(),
             id: event_id.into(),
@@ -2103,15 +2142,38 @@ fn relay(v: V) -> Res {
             return Err("Duplicate request");
         }
         let mut c = customer(t, field(&e, "id")?, peer)?;
-        write_message(t, &mut c, &message, "received", "")?;
+        // A host trap can interrupt conversion, issue or delivery. Commit a
+        // visible warning alongside the event claim before any of those calls.
+        let state = if order { "review order" } else { "received" };
+        let saved = write_message(t, &mut c, &message, state, "")?;
         put(C, &c, Some(t))?;
-        put("inbox", &json!({"id":event_id,"parent":e["id"]}), Some(t))
+        put("inbox", &json!({"id":event_id,"parent":e["id"]}), Some(t))?;
+        Ok(saved)
     })?;
-    if order {
-        incoming(&e, peer, &request)
-    } else {
-        Ok(json!({"received":true}))
+    if !order {
+        return Ok(json!({"received":true}));
     }
+    let result = incoming(&e, peer, &request);
+    change(M, field(&saved, "id")?, |m| {
+        match &result {
+            Ok(_) => m["delivery"] = json!("received"),
+            Err(reason) => {
+                m["delivery"] = json!("review order");
+                m["orderError"] = json!(reason);
+            }
+        }
+        Ok(())
+    })?;
+    if let Err(reason) = &result
+        && let Some(message) = rejection(reason)
+    {
+        reply(
+            &e,
+            peer,
+            json!({"id":request["id"], "type":1, "message":message, "payment_options":[]}),
+        )?;
+    }
+    result
 }
 
 fn show(v: V) -> Res {

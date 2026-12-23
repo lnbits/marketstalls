@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Disposable Nostr Market</title>
+<p>Loading local merchants…</p>
+<script src="/js/nostr.bundle.js"></script>
+<script>
+  // Set only the saved marketplace and disposable identity. Leave catalogs,
+  // orders, DMs and subscriptions to the stock application.
+  fetch('/market.json', {cache: 'no-store'}).then(r => r.json()).then(market => {
+    const save = (key, value) =>
+      localStorage.setItem('nostrmarket.' + key, '__q_objt|' + JSON.stringify(value))
+    const privkey = NostrTools.generatePrivateKey()
+    const pubkey = NostrTools.getPublicKey(privkey)
+    save('account', {privkey, pubkey, nsec: NostrTools.nip19.nsecEncode(privkey),
+      npub: NostrTools.nip19.npubEncode(pubkey), useExtension: false})
+    save('markets', [market])
+    location.replace('/')
+  })
+</script>

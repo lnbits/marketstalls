@@ -132,8 +132,17 @@ async def exercise(base, releases):
         (restored,) = [
             e for e in (await call("/dashboard"))["entries"] if e["id"] == entry["id"]
         ]
-        for field in ("title", "active", "wallet"):
+        for field in (
+            "title",
+            "active",
+            "wallet",
+            "pubkey",
+            "relay",
+            "products",
+            "shipping",
+        ):
             assert restored[field] == entry[field]
+        assert restored["relayProvider"] == "direct"
         print("Verified stored data after upgrade", EXT, flush=True)
 
 

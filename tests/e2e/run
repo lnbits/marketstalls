@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+core_rev=f14b7bdec550340589e2a728329a55a220f23f7f
+relay_rev=e7776dea0d96a6bc70d9ea31d3757e430d64cf9e83f13a70f838c11cf02a81b7
+client_rev=4f849dc4632e189729b07f0e0239ea3de7f879a4
+
+# Never modify an existing checkout, including the upstream marketplace.
+source_path() {
+    local repo="$1" rev="$2" override="$3" dest=".sources/$1-$2"
+    if [[ -n "$override" ]]; then
+        (cd "$override" && pwd -P)
+        return
+    fi
+    if [[ ! -d "$dest" ]]; then
+        local tmp
+        tmp=$(mktemp -d .sources/download.XXXXXX)
+        curl --fail --silent --show-error --location --retry 3 \
+          "https://codeload.github.com/lnbits/$repo/tar.gz/$rev" |
+          tar xz -C "$tmp" --strip-components=1 || return 1
+        mv "$tmp" "$dest"
+    fi
+    (cd "$dest" && pwd -P)
+}
+
+compose=(docker compose -f compose.yaml)
+case "${1:-}" in
+    up|down) compose+=(-f manual.yaml) ;;
+    test) ;;
+    *) echo "Usage: $0 test|up|down" >&2; exit 2 ;;
+esac
+dc() { "${compose[@]}" "$@"; }
+phase() { dc run --no-deps --rm -T runner node suite.mjs "$1"; }
+if [[ "$1" == down ]]; then
+    dc --profile test down --volumes
+    exit
+fi
+mkdir -p .sources/npm artifacts
+CORE_PATH=$(source_path lnbits "$core_rev" "${CORE_PATH:-}")
+MULTIRELAY_PATH=$(source_path multirelay "$relay_rev" "${MULTIRELAY_PATH:-}")
+CLIENT_PATH=$(source_path nostr-market-app "$client_rev" "${CLIENT_PATH:-}")
+export CORE_PATH MULTIRELAY_PATH CLIENT_PATH
+# The core .dockerignore excludes the Node lockfile. Stage just those files
+# for a separate context so the Playwright runner uses the same pinned tree.
+cp "$CORE_PATH/package.json" "$CORE_PATH/package-lock.json" .sources/npm/
+dc --profile test build
+# An automated run always starts with new relay databases and new identities.
+dc --profile test down --volumes
+cleanup() {
+    if [[ $? -ne 0 ]]; then
+        dc logs --no-color > artifacts/compose.log 2>&1 || true
+    fi
+    dc --profile test down --volumes
+}
+if [[ "$1" == test ]]; then trap cleanup EXIT; fi
+dc up -d --wait --wait-timeout 180
+phase init
+if [[ "$1" == up ]]; then
+    echo 'Open http://127.0.0.1:18080/setup.html and http://127.0.0.1:15000'
+    echo 'The disposable LNbits login is test_admin with this password'
+    dc run --rm --no-deps -T runner cat /state/password
+    exit
+fi
+phase pickup
+phase shipping
+phase inventory
+phase isolation
+dc stop relay1
+phase second
+dc up -d --wait relay1
+phase restored
+dc stop relay2
+phase first
+dc stop relay1
+phase offline
+dc up -d --wait relay1 relay2
+phase recovered
+dc restart lnbits
+dc up -d --wait --wait-timeout 180 lnbits
+phase restart
+phase configuration

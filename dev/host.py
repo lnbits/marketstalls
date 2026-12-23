@@ -193,6 +193,7 @@ async def run_tests(base):
         imported = dict(data, importKey=test_key)
         entry = await call("POST", "/manage", imported)
         assert entry["pubkey"] == merchant.public_key().to_hex()
+        assert entry["relayProvider"] == "direct"
         assert test_key not in json.dumps(entry)
         assert test_key not in json.dumps(await call("GET", "/dashboard"))
         assert test_key not in json.dumps(await call("GET", "/view/" + entry["id"]))
@@ -473,6 +474,43 @@ async def run_tests(base):
                     == 1
                 )
                 assert (await owner("customers"))["customers"][0]["unread"] == 0
+                # Reject an unfulfillable encrypted order once, even when two
+                # relays deliver it. Keep the error visible in the owner's inbox.
+                refused = dict(
+                    req,
+                    id="out-of-stock",
+                    items=[dict(items[0], quantity=100)],
+                    address="private shipping address",
+                )
+                payload = await signer.nip04_encrypt(target, json.dumps(refused))
+                event = (
+                    nip.EventBuilder(nip.Kind(4), payload)
+                    .tags([nip.Tag.public_key(target)])
+                    .sign_with_keys(peer)
+                )
+                frame = json.dumps(["EVENT", entry["id"], json.loads(event.as_json())])
+                before = len(relay.sent)
+                await relay.inbox.put(frame)
+                await relay.inbox.put(frame)
+                async with asyncio.timeout(10):
+                    while len(relay.sent) == before:
+                        await asyncio.sleep(0.1)
+                reply = json.loads(
+                    await signer.nip04_decrypt(target, relay.sent[-1][1]["content"])
+                )
+                assert reply == {
+                    "id": refused["id"],
+                    "type": 1,
+                    "message": "Insufficient stock",
+                    "payment_options": [],
+                }
+                thread = await owner("thread", peer=customer_key)
+                failure = thread["messages"][0]
+                assert failure["delivery"] == "review order"
+                assert failure["orderError"] == "Insufficient stock"
+                assert refused["address"] not in json.dumps(thread)
+                assert len((await call("GET", "/dashboard"))["orders"]) == 1
+                assert len(relay.sent) == before + 1
                 manual = await owner(
                     "send", peer=customer_key, message="Yes, from noon"
                 )
@@ -642,6 +680,62 @@ async def run_tests(base):
                 assert not (
                     await get_scheduled_jobs_paginated("extension:" + EXT, user["id"])
                 ).data
+                original = (await call("GET", "/dashboard"))["entries"][0]
+                count = len(relay.sent)
+                internal = await owner("edit", relayProvider="multirelay")
+                assert internal["relayProvider"] == "multirelay"
+                # The MultiRelay extension is deliberately absent in this
+                # single-extension host. Never fall back to the old endpoint.
+                missing = await api.post(
+                    url + "/manage", json=dict(action="connect", id=entry["id"])
+                )
+                assert missing.status_code == 400
+                assert "MultiRelay is missing" in missing.json()["detail"]
+                state = (await call("GET", "/dashboard"))["entries"][0]
+                assert state["subscription"] == "disconnected"
+                assert "MultiRelay is missing" in state["relayError"]
+                jobs = await get_scheduled_jobs_paginated(
+                    "extension:" + EXT, user["id"]
+                )
+                assert len(jobs.data) == 1
+                await dispatch_wasm_schedule(jobs.data[0])
+                assert len(relay.sent) == count
+                relay = Relay()
+                direct = await owner("edit", relayProvider="direct")
+                assert direct["relayProvider"] == "direct"
+                assert [f[0] for f in relay.sent] == ["REQ"]
+                for field in (
+                    "id",
+                    "pubkey",
+                    "wallet",
+                    "products",
+                    "shipping",
+                    "profile",
+                    "relay",
+                ):
+                    assert direct[field] == internal[field] == original[field]
+                assert test_key not in json.dumps([direct, internal, state])
+                assert (await call("GET", "/receipt/" + orders[0]["id"]))[
+                    "status"
+                ] == "shipped"
+                # Restarting the host drops in-memory sockets without notifying
+                # the guest. Switch before the next maintenance job can run.
+                await outbound_websockets.stop(EXT)
+                assert not outbound_websockets.connections
+                switched = await owner("edit", relayProvider="multirelay")
+                assert switched["relayProvider"] == "multirelay"
+                assert switched["subscription"] == "disconnected"
+                assert "MultiRelay is missing" in switched["relayError"]
+                assert switched == (await call("GET", "/dashboard"))["entries"][0]
+                assert [f[0] for f in relay.sent] == ["REQ"]
+                await owner("disconnect")
+                restored = await owner("edit", relayProvider="direct")
+                assert restored["relay"] == original["relay"]
+                assert restored["subscription"] == "disconnected"
+                print(
+                    "Verified provider switch with a stale socket, missing target and direct recovery",
+                    flush=True,
+                )
                 print(
                     "Verified simulated relay, encrypted requests and scheduled reconnection",
                     EXT,
@@ -1312,6 +1406,13 @@ async def run_tests(base):
         )
         if await browser.wait():
             raise RuntimeError("Browser verification failed")
+        no_url = dict(data, relayProvider="multirelay")
+        del no_url["relay"]
+        created = await call("POST", "/manage", no_url)
+        assert created["relayProvider"] == "multirelay" and "relay" not in created
+        assert "relayProvider" not in await call("GET", "/view/" + created["id"])
+        invalid = dict(no_url, relayProvider="unapproved")
+        assert (await api.post(url + "/manage", json=invalid)).status_code == 400
 
 
 async def test_server(data):

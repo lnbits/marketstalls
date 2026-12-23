@@ -41,11 +41,14 @@ interface host {
   create-invoice-public: func(request: invoice-public-request) -> invoice-response;
   invoice-status: func(request: invoice-status-request) -> invoice-status-response;
   record open-request { url: string, name: option<string> }
+  record internal-request { extension-id: string, name: option<string> }
+  record internal-response { connection-id: option<string>, error: option<string> }
   record connection { connection-id: string }
   record frame { connection-id: string, text: string }
   record sent { sent: bool }
   record closed { closed: bool }
   websocket-open: func(request: open-request) -> connection;
+  websocket-open-internal: func(request: internal-request) -> internal-response;
   websocket-close: func(request: connection) -> closed;
   websocket-send: func(request: frame) -> sent;
   list-user-wallets: func(request: wallets-request) -> wallets-response;
